@@ -387,6 +387,9 @@ class BridgeBot:
                     'from_id': from_id,
                     'text': message.get('text', ''),
                     'attachments': message.get('attachments', []),
+                    'conversation_message_id': message.get('conversation_message_id'),
+                    'event_id': raw_event.get('event_id'),
+                    'bot_longpoll': True,
                 }
                 peer_id = message.get('peer_id')
             elif isinstance(raw_event, list):
@@ -412,31 +415,54 @@ class BridgeBot:
                 logger.warning("Пропускаю VK событие без peer_id")
                 return
             peer_id = int(peer_id)
-            logger.info("Получено сообщение VK: peer_id=%s, id=%s", peer_id, raw.get('id'))
+            vk_msg_id = raw.get('id')
+            dedupe_id = (
+                vk_msg_id
+                or raw.get('conversation_message_id')
+                or raw.get('event_id')
+            )
+            logger.info("Получено сообщение VK: peer_id=%s, id=%s", peer_id, dedupe_id)
             if await self._handle_vk_control_event(event, peer_id, raw):
                 return
             tg_chat = self.chats.get_tg_chat(peer_id)
             if tg_chat is None:
                 return
-            vk_msg_id = raw.get('id')
-            key = f"vk:{peer_id}:{vk_msg_id}"
-            if not self._remember(self._seen_vk, self._seen_order, key):
-                return
-
-            # Получаем полное сообщение из API (longpoll raw может не содержать вложения)
-            try:
-                resp = await asyncio.to_thread(
-                    self.vk.messages.getById,
-                    peer_id=peer_id,
-                    message_ids=[vk_msg_id],
-                    extended=1,
-                    rev=1,
+            if dedupe_id is not None:
+                key = f"vk:{peer_id}:{dedupe_id}"
+                if not self._remember(self._seen_vk, self._seen_order, key):
+                    return
+            else:
+                logger.warning(
+                    "VK сообщение из peer_id=%s не содержит ID; дедупликация пропущена",
+                    peer_id,
                 )
-                items = resp.get('items', []) if isinstance(resp, dict) else resp
-                msg = items[0] if items else {}
-            except Exception as e:
-                logger.warning(f"messages.getById не удался ({e}), беру данные из longpoll")
-                msg = {'text': getattr(event, 'text', ''), 'attachments': raw.get('attachments', [])}
+
+            if raw.get('bot_longpoll') or vk_msg_id is None:
+                msg = {
+                    'from_id': raw.get('from_id'),
+                    'text': raw.get('text', ''),
+                    'attachments': raw.get('attachments', []),
+                }
+            else:
+                # User Long Poll may not include the full set of attachments.
+                try:
+                    resp = await asyncio.to_thread(
+                        self.vk.messages.getById,
+                        peer_id=peer_id,
+                        message_ids=[vk_msg_id],
+                        extended=1,
+                        rev=1,
+                    )
+                    items = resp.get('items', []) if isinstance(resp, dict) else resp
+                    msg = items[0] if items else {}
+                except Exception as e:
+                    logger.warning(
+                        f"messages.getById не удался ({e}), беру данные из longpoll")
+                    msg = {
+                        'from_id': raw.get('from_id'),
+                        'text': raw.get('text', ''),
+                        'attachments': raw.get('attachments', []),
+                    }
 
             sender_name = "Пользователь VK"
             from_id = msg.get('from_id') or raw.get('from_id')
@@ -458,7 +484,7 @@ class BridgeBot:
                 'attachments': msg.get('attachments', []),
             }
             await self.queue.add('vk_to_tg', payload, pair.get('name', ''))
-            logger.info(f"VK {peer_id}#{vk_msg_id} → очередь TG {tg_chat}")
+            logger.info(f"VK {peer_id}#{dedupe_id} → очередь TG {tg_chat}")
         except Exception as e:
             logger.error(f"Ошибка обработки события VK: {e}", exc_info=True)
 

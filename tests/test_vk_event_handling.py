@@ -134,6 +134,50 @@ class VkEventHandlingTests(unittest.TestCase):
             'Test chat',
         )
 
+    def test_uses_bot_longpoll_message_without_fetching_missing_vk_message_id(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.chats = Mock()
+        bot.chats.get_tg_chat.return_value = -100123
+        bot.chats.find_by_vk.return_value = {'name': 'Test chat'}
+        bot.queue = SimpleNamespace(add=AsyncMock())
+        bot.vk = SimpleNamespace(
+            messages=SimpleNamespace(getById=Mock()),
+            users=SimpleNamespace(get=Mock(return_value=[{
+                'first_name': 'Test',
+                'last_name': 'User',
+            }])),
+        )
+        bot._seen_vk = set()
+        bot._seen_order = []
+        event = VkBotMessageEvent({
+            'type': 'message_new',
+            'event_id': 'event-1',
+            'object': {
+                'message': {
+                    'from_id': 42,
+                    'peer_id': 2000000001,
+                    'conversation_message_id': 55,
+                    'text': 'hello',
+                    'attachments': [],
+                },
+            },
+            'group_id': 987654321,
+        })
+
+        asyncio.run(bot._handle_vk_event(event))
+
+        bot.vk.messages.getById.assert_not_called()
+        self.assertIn('vk:2000000001:55', bot._seen_vk)
+        bot.queue.add.assert_awaited_once_with(
+            'vk_to_tg',
+            {
+                'tg_chat': -100123,
+                'text': '👤 Test User\nhello',
+                'attachments': [],
+            },
+            'Test chat',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
