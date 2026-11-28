@@ -20,7 +20,9 @@ RUN mkdir -p /app/data
 
 # Переменные окружения по умолчанию
 ENV PYTHONUNBUFFERED=1
+ENV DATA_DIR=/app/data
 ENV CHAT_MAPPINGS_FILE=/app/data/chat_mappings.json
+ENV QUEUE_DIR=/app/data/queue
 
 # Запуск бота
 CMD ["python", "bot.py"]
