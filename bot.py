@@ -174,8 +174,11 @@ class BridgeBot:
         vk_title = ''
         try:
             info = await asyncio.to_thread(
-                self.vk.messages.getConversationById, peer_id=vk_chat_id)
-            vk_title = info.get('title', '')
+                self.vk.messages.getConversationsById, peer_ids=vk_chat_id)
+            conversations = info.get('items', [])
+            if not conversations:
+                raise ValueError(f"Беседа VK {vk_chat_id} не найдена.")
+            vk_title = conversations[0].get('chat_settings', {}).get('title', '')
         except Exception as e:
             await message.answer(f"⚠️ Не удалось получить информацию о беседе VK {vk_chat_id}: {e}.\n"
                                  "Если уверены в ID, добавьте вслепую: /addpair-force " + str(vk_chat_id))
