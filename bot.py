@@ -1,295 +1,353 @@
 """
-Telegram <-> VK Bridge Bot
-Пересылает сообщения и вложения между чатами Telegram и ВКонтакте.
+Telegram <-> VK Bridge Bot (мультипарный, с надёжной доставкой)
+
+Возможности:
+- Несколько пар чатов ВК <-> Telegram одновременно.
+- Управление парами прямо из Telegram (команды /addpair, /delpair, /pairs и т.д.)
+  только для администраторов (ADMIN_USER_IDS).
+- Надёжная пересылка: каждое сообщение сначала сохраняется в устойчивую очередь на диске
+  (persist-first) и удаляется из неё только после успешной доставки.
+  При ошибках/простое API сообщения повторяются с экспоненциальной задержкой,
+  при перезапуске бота недоставленные сообщения подхватываются из очереди.
+- Пересылка текста, фото, документов, видео, аудио/голосовых, стикеров, ссылок.
 """
 
 import asyncio
+import io
 import logging
 import os
-import io
 import tempfile
-from typing import Dict, Optional, Tuple
+import time
+from typing import Optional, Set
 
 import aiohttp
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import Command
 from aiogram.enums import ChatType
+from aiogram.filters import Command, CommandObject
 from vk_api import VkApi
 from vk_api.longpoll import VkLongPoll, VkEventType
 from vk_api.upload import VkUpload
+from vk_api.utils import get_random_id
 
 from config import Config
+from storage import ChatStore, QueueStore
 
-# Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
 
+MAX_FILE_SIZE_TG = 50 * 1024 * 1024  # лимит Bot API на скачивание/загрузку
+
 
 class BridgeBot:
     def __init__(self, config: Config):
         self.config = config
-        
-        # Telegram bot
+
+        # Хранилища (persist на диск)
+        self.chats = ChatStore(config.CHAT_MAPPINGS_FILE)
+        self.queue = QueueStore(config.QUEUE_DIR)
+
+        # Telegram
         self.tg_bot = Bot(token=config.TELEGRAM_BOT_TOKEN)
         self.tg_dp = Dispatcher()
-        
-        # VK API
+
+        # VK (синхронный vk_api — вызываем через to_thread)
         self.vk_session = VkApi(token=config.VK_TOKEN)
         self.vk = self.vk_session.get_api()
         self.vk_upload = VkUpload(self.vk_session)
         self.vk_longpoll = VkLongPoll(self.vk_session)
-        
-        # HTTP сессия для скачивания файлов
+
         self.http_session: Optional[aiohttp.ClientSession] = None
-        
-        # Маппинг: chat_id -> (type, target_id)
-        # type: 'tg' или 'vk'
-        self.chat_mapping: Dict[str, Tuple[str, int]] = {}
-        self._load_chat_mapping()
-        
-        # Кэш для отслеживания сообщений (чтобы не дублировать)
-        self.processed_messages = set()
-        
-        # Регистрация обработчиков Telegram
+
+        # Дедупликация (id уже обработанных входящих сообщений)
+        self._seen_tg: Set[str] = set()
+        self._seen_vk: Set[str] = set()
+        self._seen_order = []  # для усечения
+
+        # Состояние диалога добавления пары не нужно: /addpair сам принимает ID
+
         self._register_handlers()
-    
-    def _load_chat_mapping(self):
-        """Загрузка маппинга чатов из конфигурации"""
-        for mapping in self.config.CHAT_MAPPINGS:
-            tg_chat_id = mapping['telegram_chat_id']
-            vk_chat_id = mapping['vk_chat_id']
-            self.chat_mapping[f"tg_{tg_chat_id}"] = ('vk', vk_chat_id)
-            self.chat_mapping[f"vk_{vk_chat_id}"] = ('tg', tg_chat_id)
-        logger.info(f"Загружено {len(self.config.CHAT_MAPPINGS)} маппингов чатов")
-    
-    def _register_handlers(self):
-        """Регистрация обработчиков для Telegram"""
-        self.tg_dp.message.register(self.handle_telegram_message, F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.PRIVATE}))
-        self.tg_dp.edited_message.register(self.handle_telegram_edit, F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.PRIVATE}))
-    
+
+    # ==================== Утилиты ====================
+
+    def _remember(self, store: Set[str], order: list, key: str, maxlen: int = 5000) -> bool:
+        """True, если ключ новый. Ограничивает размер множества."""
+        if key in store:
+            return False
+        store.add(key)
+        order.append(key)
+        if len(order) > maxlen:
+            for old in order[:maxlen // 2]:
+                store.discard(old)
+            del order[:maxlen // 2]
+        return True
+
+    def _is_admin(self, user_id: int) -> bool:
+        return user_id in self.config.ADMIN_USER_IDS
+
+
+    # ==================== Запуск ====================
+
     async def start(self):
-        """Запуск бота"""
         self.http_session = aiohttp.ClientSession()
-        
-        # Запуск Telegram и VK слушателей параллельно
+        logger.info(f"Загружено пар чатов: {len(self.chats.list_mappings())}, "
+                    f"в очереди на доставку: {self.queue.stats()['pending']}")
         await asyncio.gather(
             self._run_telegram(),
-            self._run_vk_listener()
+            self._run_vk_listener(),
+            self._run_queue_worker(),
         )
-    
+
     async def stop(self):
-        """Остановка бота"""
         if self.http_session:
             await self.http_session.close()
         await self.tg_bot.session.close()
-    
-    # ==================== TELEGRAM ====================
-    
-    async def _run_telegram(self):
-        """Запуск Telegram бота"""
-        logger.info("Запуск Telegram бота...")
-        await self.tg_dp.start_polling(self.tg_bot)
-    
+
+    # ==================== ADMIN COMMANDS (Telegram) ====================
+
+    def _register_handlers(self):
+        dp = self.tg_dp
+        dp.message.register(self.cmd_start, Command('start'))
+        dp.message.register(self.cmd_help, Command('help'))
+        dp.message.register(self.cmd_pairs, Command('pairs'))
+        dp.message.register(self.cmd_addpair, Command('addpair'))
+        dp.message.register(self.cmd_delpair, Command('delpair'))
+        dp.message.register(self.cmd_status, Command('status'))
+        dp.message.register(self.cmd_retry, Command('retry'))
+        dp.message.register(self.cmd_addpair_force, Command('addpair-force'))
+        # Пересылка: любые сообщения в привязанных чатах
+        dp.message.register(self.handle_telegram_message,
+                            F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.PRIVATE}))
+        dp.edited_message.register(self.handle_telegram_edit,
+                                   F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.PRIVATE}))
+
+    async def cmd_start(self, message: types.Message):
+        await self.cmd_help(message)
+
+    async def cmd_help(self, message: types.Message):
+        is_adm = self._is_admin(message.from_user.id) if message.from_user else False
+        lines = [
+            "🔗 TG↔VK Bridge. Бот пересылает сообщения между связанными чатами.",
+            "",
+            "Команды:",
+            "/pairs — список подключённых пар чатов",
+        ]
+        if is_adm:
+            lines += [
+                "/addpair <vk_chat_id> [название] — привязать текущий Telegram-чат к беседе VK",
+                "/delpair <tg_chat_id | vk_chat_id> — отвязать пару",
+                "/status — состояние бота и очередь доставки",
+                "/retry — немедленно повторить все недоставленные сообщения",
+            ]
+        else:
+            lines.append("(Управление парами доступно только администраторам)")
+        await message.answer("\n".join(lines))
+
+    async def cmd_pairs(self, message: types.Message):
+        mappings = self.chats.list_mappings()
+        if not mappings:
+            await message.answer("Пары чатов не подключены.\n/addpair <vk_chat_id> [название]")
+            return
+        lines = ["📋 Подключённые пары:"]
+        for i, m in enumerate(mappings, 1):
+            active = '🟢' if message.chat.id == m['telegram_chat_id'] else '⚪️'
+            lines.append(f"{active} {i}. «{m.get('name', '')}»\n"
+                         f"   TG: {m['telegram_chat_id']} ↔ VK: {m['vk_chat_id']}")
+        await message.answer("\n".join(lines))
+
+    async def cmd_addpair(self, message: types.Message, command: CommandObject):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        args = (command.args or '').split(maxsplit=1)
+        if not args or not args[0].lstrip('-').isdigit():
+            await message.answer("Формат: /addpair <vk_chat_id> [название]\n"
+                                 "ID беседы VK начинается с 2000000001.")
+            return
+        vk_chat_id = int(args[0])
+        name = args[1].strip() if len(args) > 1 else ''
+        tg_chat_id = message.chat.id
+
+        # Проверим, что такой беседы VK нет в других парах, и попробуем получить её название
+        vk_title = ''
+        try:
+            info = await asyncio.to_thread(
+                self.vk.messages.getConversationById, peer_id=vk_chat_id)
+            vk_title = info.get('title', '')
+        except Exception as e:
+            await message.answer(f"⚠️ Не удалось получить информацию о беседе VK {vk_chat_id}: {e}.\n"
+                                 "Если уверены в ID, добавьте вслепую: /addpair-force " + str(vk_chat_id))
+            return
+
+        ok, msg = await self.chats.add(name or vk_title or f"pair_{vk_chat_id}", tg_chat_id, vk_chat_id)
+        if ok:
+            await message.answer(f"✅ {msg}\nTG {tg_chat_id} ↔ VK {vk_chat_id} ({vk_title})")
+            # Тестовое сообщение в VK
+            try:
+                await asyncio.to_thread(self._send_vk_raw, vk_chat_id,
+                                        f"🔗 Мост установлен. Чат Telegram: {message.chat.title or message.chat.id}")
+            except Exception as e:
+                logger.warning(f"Тест в VK не отправлен: {e}")
+        else:
+            await message.answer(f"❌ {msg}")
+
+    async def cmd_delpair(self, message: types.Message, command: CommandObject):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        args = (command.args or '').split()
+        if not args or not args[0].lstrip('-').isdigit():
+            await message.answer("Формат: /delpair <tg_chat_id или vk_chat_id>")
+            return
+        v = int(args[0])
+        ok, msg = await self.chats.remove(tg_chat_id=v, vk_chat_id=v)
+        await message.answer(("✅ " if ok else "❌ ") + msg)
+
+    async def cmd_status(self, message: types.Message):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        st = self.queue.stats()
+        lines = [
+            "📊 Статус:",
+            f"Пар чатов: {len(self.chats.list_mappings())}",
+            f"Очередь доставки: {st['pending']}",
+        ]
+        if st.get('oldest'):
+            age = int(time.time() - st['oldest'])
+            lines.append(f"Старейшее в очереди: {age} сек.")
+        await message.answer("\n".join(lines))
+
+    async def cmd_retry(self, message: types.Message):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        count = 0
+        for mid in list(self.queue.items.keys()):
+            await self.queue.set_next_try(mid, 0)
+            count += 1
+        await message.answer(f"🔄 Повтор для {count} сообщений поставлен в очередь.")
+
+    async def cmd_addpair_force(self, message: types.Message, command: CommandObject):
+        """/addpair-force <vk_chat_id> — добавить пару без проверки беседы VK."""
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        args = (command.args or '').split(maxsplit=1)
+        if not args or not args[0].lstrip('-').isdigit():
+            await message.answer("Формат: /addpair-force <vk_chat_id> [название]")
+            return
+        vk_chat_id = int(args[0])
+        name = args[1].strip() if len(args) > 1 else ''
+        ok, msg = await self.chats.add(name or f"pair_{vk_chat_id}", message.chat.id, vk_chat_id)
+        await message.answer(("✅ " if ok else "❌ ") + msg +
+                             f"\nTG {message.chat.id} ↔ VK {vk_chat_id}")
+
+    # ==================== TG -> VK ====================
+
     async def handle_telegram_message(self, message: types.Message):
-        """Обработка входящего сообщения из Telegram"""
-        chat_id = message.chat.id
-        mapping_key = f"tg_{chat_id}"
-        
-        if mapping_key not in self.chat_mapping:
+        tg_chat_id = message.chat.id
+        vk_peer = self.chats.get_vk_peer(tg_chat_id)
+        if vk_peer is None:
             return
-        
-        msg_id = message.message_id
-        if msg_id in self.processed_messages:
+        # Не пересылать команды бота/служебку
+        if message.text and message.text.startswith('/'):
             return
-        self.processed_messages.add(msg_id)
-        
-        target_type, target_id = self.chat_mapping[mapping_key]
-        
-        if target_type != 'vk':
+        if getattr(message, 'sender_bot', False):
             return
-        
-        logger.info(f"Получено сообщение из TG chat {chat_id}, пересылаем в VK peer {target_id}")
-        
-        try:
-            # Формируем текст сообщения
-            text = self._format_tg_message(message)
-            
-            # Собираем вложения
-            attachments = await self._upload_tg_attachments_to_vk(message, target_id)
-            
-            # Отправляем в VK
-            self._send_vk_message(target_id, text, attachments)
-            
-        except Exception as e:
-            logger.error(f"Ошибка при пересылке из TG в VK: {e}", exc_info=True)
-    
+        key = f"tg:{tg_chat_id}:{message.message_id}"
+        if not self._remember(self._seen_tg, self._seen_order, key):
+            return
+
+        pair = self.chats.find_by_tg(tg_chat_id) or {}
+        payload = await self._serialize_tg_message(message)
+        payload['vk_peer'] = vk_peer
+        await self.queue.add('tg_to_vk', payload, pair.get('name', ''))
+        logger.info(f"TG {tg_chat_id}#{message.message_id} → очередь VK {vk_peer}")
+
     async def handle_telegram_edit(self, message: types.Message):
-        """Обработка редактирования сообщения из Telegram"""
-        # VK API не поддерживает редактирование сообщений
-        # Отправляем как новое сообщение с пометкой
-        chat_id = message.chat.id
-        mapping_key = f"tg_{chat_id}"
-        
-        if mapping_key not in self.chat_mapping:
+        tg_chat_id = message.chat.id
+        vk_peer = self.chats.get_vk_peer(tg_chat_id)
+        if vk_peer is None:
             return
-        
-        target_type, target_id = self.chat_mapping[mapping_key]
-        if target_type != 'vk':
+        key = f"tge:{tg_chat_id}:{message.message_id}:{getattr(message, 'edit_date', 0)}"
+        if not self._remember(self._seen_tg, self._seen_order, key):
             return
-        
-        text = f"✏️ [Редактировано]\n{self._format_tg_message(message)}"
-        
-        try:
-            attachments = await self._upload_tg_attachments_to_vk(message, target_id)
-            self._send_vk_message(target_id, text, attachments)
-        except Exception as e:
-            logger.error(f"Ошибка при пересылке редактирования из TG в VK: {e}", exc_info=True)
-    
-    def _format_tg_message(self, message: types.Message) -> str:
-        """Форматирование текста сообщения из Telegram"""
-        parts = []
-        
-        # Имя отправителя
-        sender_name = self._get_tg_sender_name(message)
-        if sender_name:
-            parts.append(f"👤 {sender_name}")
-        
-        # Текст сообщения
-        text = message.text or message.caption or ""
-        if text:
-            parts.append(text)
-        
-        return "\n".join(parts) if parts else ""
-    
-    def _get_tg_sender_name(self, message: types.Message) -> str:
-        """Получение имени отправителя из Telegram"""
+        pair = self.chats.find_by_tg(tg_chat_id) or {}
+        payload = await self._serialize_tg_message(message, edited=True)
+        payload['vk_peer'] = vk_peer
+        await self.queue.add('tg_to_vk', payload, pair.get('name', ''))
+
+    async def _serialize_tg_message(self, message: types.Message, edited: bool = False) -> dict:
+        """Превращаем сообщение TG в JSON- совместимый payload для повторных попыток.
+
+        Файлы скачиваются один раз и сохраняются в DATA_DIR/files, чтобы
+        повторные попытки не зависели от протухших file_id.
+        """
+        sender = "Unknown"
         if message.from_user:
-            name = message.from_user.full_name or message.from_user.username or "Unknown"
-            return name
-        # Для пересланных сообщений от имени канала
-        if message.sender_chat:
-            return message.sender_chat.title or "Channel"
-        return "Unknown"
-    
-    async def _upload_tg_attachments_to_vk(self, message: types.Message, peer_id: int) -> list:
-        """Загрузка вложений из Telegram в VK"""
-        attachments = []
-        
-        # Фото
+            sender = message.from_user.full_name or message.from_user.username or "Unknown"
+        elif message.sender_chat:
+            sender = message.sender_chat.title or "Channel"
+
+        text = message.text or message.caption or ""
+        if edited:
+            text = f"✏️ [Редактировано]\n{text}"
+        formatted = f"👤 {sender}\n{text}" if text else f"👤 {sender}"
+
+        files_dir = os.path.join(self.config.DATA_DIR, 'files')
+        os.makedirs(files_dir, exist_ok=True)
+        attachments = []  # [{'kind': 'photo'|'doc'|..., 'path': ..., 'filename': ...}]
+
+        async def save(file_id, filename_hint):
+            try:
+                fi = await self.tg_bot.get_file(file_id)
+                if fi.file_size and fi.file_size > MAX_FILE_SIZE_TG:
+                    return None
+                data = await self._download_tg_file(fi.file_path)
+                if data is None:
+                    return None
+                path = os.path.join(files_dir, f"{int(time.time()*1000)}_{os.path.basename(fi.file_path or 'file')}")
+                with open(path, 'wb') as f:
+                    f.write(data)
+                return {'path': path, 'filename': filename_hint or os.path.basename(fi.file_path or 'file')}
+            except Exception as e:
+                logger.error(f"Ошибка сохранения файла TG {file_id}: {e}")
+                return None
+
         if message.photo:
-            photo = message.photo[-1]  # Берём фото максимального размера
-            file_info = await self.tg_bot.get_file(photo.file_id)
-            file_data = await self._download_tg_file(file_info.file_path)
-            if file_data:
-                try:
-                    response = self.vk_upload.photo_messages(
-                        peer_id=peer_id,
-                        attachment=io.BytesIO(file_data),
-                        filename='photo.jpg'
-                    )
-                    if response:
-                        attachments.append(f"photo{response[0]['owner_id']}_{response[0]['id']}")
-                except Exception as e:
-                    logger.error(f"Ошибка загрузки фото в VK: {e}")
-        
-        # Документы
+            f = await save(message.photo[-1].file_id, 'photo.jpg')
+            if f:
+                attachments.append({'kind': 'photo', **f})
         if message.document:
-            doc = message.document
-            file_info = await self.tg_bot.get_file(doc.file_id)
-            file_data = await self._download_tg_file(file_info.file_path)
-            if file_data:
-                try:
-                    response = self.vk_upload.document_messages(
-                        peer_id=peer_id,
-                        doc=io.BytesIO(file_data),
-                        title=doc.file_name or 'document'
-                    )
-                    if response and 'doc' in response:
-                        d = response['doc']
-                        attachments.append(f"doc{d['owner_id']}_{d['id']}")
-                except Exception as e:
-                    logger.error(f"Ошибка загрузки документа в VK: {e}")
-        
-        # Видео
+            f = await save(message.document.file_id, message.document.file_name or 'document')
+            if f:
+                attachments.append({'kind': 'doc', **f})
         if message.video:
-            video = message.video
-            file_info = await self.tg_bot.get_file(video.file_id)
-            file_data = await self._download_tg_file(file_info.file_path)
-            if file_data:
-                try:
-                    # Для видео используем сохранение и отправку
-                    with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as tmp:
-                        tmp.write(file_data)
-                        tmp_path = tmp.name
-                    
-                    response = self.vk_upload.video(
-                        video_file=tmp_path,
-                        name='video',
-                        description='Video from Telegram'
-                    )
-                    os.unlink(tmp_path)
-                    
-                    if response and 'owner_id' in response and 'video_id' in response:
-                        attachments.append(f"video{response['owner_id']}_{response['video_id']}")
-                except Exception as e:
-                    logger.error(f"Ошибка загрузки видео в VK: {e}")
-        
-        # Аудио/Голосовые
+            f = await save(message.video.file_id, (message.video.file_name or 'video.mp4'))
+            if f:
+                attachments.append({'kind': 'video', **f})
         if message.voice:
-            file_info = await self.tg_bot.get_file(message.voice.file_id)
-            file_data = await self._download_tg_file(file_info.file_path)
-            if file_data:
-                try:
-                    response = self.vk_upload.document_messages(
-                        peer_id=peer_id,
-                        doc=io.BytesIO(file_data),
-                        title='voice.ogg'
-                    )
-                    if response and 'doc' in response:
-                        d = response['doc']
-                        attachments.append(f"doc{d['owner_id']}_{d['id']}")
-                except Exception as e:
-                    logger.error(f"Ошибка загрузки голосового в VK: {e}")
-        
+            f = await save(message.voice.file_id, 'voice.ogg')
+            if f:
+                attachments.append({'kind': 'doc', **f})
         if message.audio:
-            file_info = await self.tg_bot.get_file(message.audio.file_id)
-            file_data = await self._download_tg_file(file_info.file_path)
-            if file_data:
-                try:
-                    response = self.vk_upload.document_messages(
-                        peer_id=peer_id,
-                        doc=io.BytesIO(file_data),
-                        title=message.audio.file_name or 'audio.mp3'
-                    )
-                    if response and 'doc' in response:
-                        d = response['doc']
-                        attachments.append(f"doc{d['owner_id']}_{d['id']}")
-                except Exception as e:
-                    logger.error(f"Ошибка загрузки аудио в VK: {e}")
-        
-        # Стикер (конвертируем в изображение)
+            f = await save(message.audio.file_id, message.audio.file_name or 'audio.mp3')
+            if f:
+                attachments.append({'kind': 'doc', **f})
         if message.sticker:
-            file_info = await self.tg_bot.get_file(message.sticker.file_id)
-            file_data = await self._download_tg_file(file_info.file_path)
-            if file_data:
-                try:
-                    response = self.vk_upload.photo_messages(
-                        peer_id=peer_id,
-                        attachment=io.BytesIO(file_data),
-                        filename='sticker.png'
-                    )
-                    if response:
-                        attachments.append(f"photo{response[0]['owner_id']}_{response[0]['id']}")
-                except Exception as e:
-                    logger.error(f"Ошибка загрузки стикера в VK: {e}")
-        
-        return attachments
-    
+            f = await save(message.sticker.file_id, 'sticker.png')
+            if f:
+                attachments.append({'kind': 'photo', **f})
+
+        if not text and not attachments:
+            return {'text': '', 'attachments': []}
+
+        return {'text': formatted, 'attachments': attachments}
+
     async def _download_tg_file(self, file_path: str) -> Optional[bytes]:
-        """Скачивание файла из Telegram"""
         try:
             url = f"https://api.telegram.org/file/bot{self.config.TELEGRAM_BOT_TOKEN}/{file_path}"
             async with self.http_session.get(url) as response:
@@ -298,239 +356,274 @@ class BridgeBot:
         except Exception as e:
             logger.error(f"Ошибка скачивания файла из TG: {e}")
         return None
-    
-    def _send_vk_message(self, peer_id: int, text: str, attachments: list = None):
-        """Отправка сообщения в VK"""
-        params = {
-            'peer_id': peer_id,
-            'random_id': 0,  # 0 = автогенерация
-        }
-        
-        if text:
-            params['message'] = text
-        
-        if attachments:
-            params['attachment'] = ','.join(attachments)
-        
-        if not text and not attachments:
-            return
-        
-        self.vk.messages.send(**params)
-        logger.info(f"Сообщение отправлено в VK peer {peer_id}")
-    
-    # ==================== VK ====================
-    
+
+    # ==================== VK -> TG ====================
+
     async def _run_vk_listener(self):
-        """Запуск слушателя VK Long Poll"""
         logger.info("Запуск VK Long Poll слушателя...")
-        
         while True:
             try:
-                for event in self.vk_longpoll.listen():
-                    if event.type == VkEventType.MESSAGE_NEW:
-                        await self._handle_vk_message(event)
+                loop = asyncio.get_running_loop()
+                def listen():
+                    for event in self.vk_longpoll.listen():
+                        if event.type == VkEventType.MESSAGE_NEW:
+                            asyncio.run_coroutine_threadsafe(self._handle_vk_event(event), loop)
+                await asyncio.to_thread(listen)
             except Exception as e:
                 logger.error(f"Ошибка VK Long Poll: {e}", exc_info=True)
                 await asyncio.sleep(5)
-    
-    async def _handle_vk_message(self, event):
-        """Обработка входящего сообщения из VK"""
-        # Пропускаем свои сообщения (от бота)
-        if hasattr(event, 'message') and event.message.get('out'):
-            return
-        
-        peer_id = event.peer_id
-        mapping_key = f"vk_{peer_id}"
-        
-        if mapping_key not in self.chat_mapping:
-            return
-        
-        target_type, target_id = self.chat_mapping[mapping_key]
-        
-        if target_type != 'tg':
-            return
-        
-        logger.info(f"Получено сообщение из VK peer {peer_id}, пересылаем в TG chat {target_id}")
-        
+
+    async def _handle_vk_event(self, event):
         try:
-            # Получаем полную информацию о сообщении
-            msg = event.message if hasattr(event, 'message') else {'text': event.text, 'peer_id': peer_id}
-            
-            # Получаем имя отправителя
-            sender_name = await self._get_vk_sender_name(peer_id, event)
-            
-            # Формируем текст
-            text = self._format_vk_message(msg, sender_name)
-            
-            # Обрабатываем вложения
-            await self._forward_vk_attachments_to_tg(msg, target_id, text)
-            
+            if getattr(event, 'out', False):
+                return
+            raw = getattr(event, 'raw', {}) or {}
+            if raw.get('out'):
+                return
+            peer_id = event.peer_id
+            tg_chat = self.chats.get_tg_chat(peer_id)
+            if tg_chat is None:
+                return
+            vk_msg_id = raw.get('id')
+            key = f"vk:{peer_id}:{vk_msg_id}"
+            if not self._remember(self._seen_vk, self._seen_order, key):
+                return
+
+            # Получаем полное сообщение из API (longpoll raw может не содержать вложения)
+            try:
+                resp = await asyncio.to_thread(
+                    self.vk.messages.getById,
+                    peer_id=peer_id,
+                    message_ids=[vk_msg_id],
+                    extended=1,
+                    rev=1,
+                )
+                items = resp.get('items', []) if isinstance(resp, dict) else resp
+                msg = items[0] if items else {}
+            except Exception as e:
+                logger.warning(f"messages.getById не удался ({e}), беру данные из longpoll")
+                msg = {'text': getattr(event, 'text', ''), 'attachments': raw.get('attachments', [])}
+
+            sender_name = "Пользователь VK"
+            from_id = msg.get('from_id') or raw.get('from_id')
+            if from_id and from_id > 0:
+                try:
+                    users = await asyncio.to_thread(self.vk.users.get, user_ids=from_id)
+                    if users:
+                        sender_name = f"{users[0]['first_name']} {users[0]['last_name']}"
+                except Exception as e:
+                    logger.warning(f"Не удалось получить имя пользователя VK: {e}")
+
+            text = msg.get('text', '')
+            formatted = f"👤 {sender_name}\n{text}" if text else f"👤 {sender_name}"
+
+            pair = self.chats.find_by_vk(peer_id) or {}
+            payload = {
+                'tg_chat': tg_chat,
+                'text': formatted,
+                'attachments': msg.get('attachments', []),
+            }
+            await self.queue.add('vk_to_tg', payload, pair.get('name', ''))
+            logger.info(f"VK {peer_id}#{vk_msg_id} → очередь TG {tg_chat}")
         except Exception as e:
-            logger.error(f"Ошибка при пересылке из VK в TG: {e}", exc_info=True)
-    
-    async def _get_vk_sender_name(self, peer_id: int, event) -> str:
-        """Получение имени отправителя из VK"""
+            logger.error(f"Ошибка обработки события VK: {e}", exc_info=True)
+
+    # ==================== ОЧЕРЕДЬ ДОСТАВКИ ====================
+
+    async def _run_queue_worker(self):
+        """Бесконечный worker: достает из persistent очереди и доставляет.
+        Недоставленные сообщения остаются в очереди до успешной отправки."""
+        logger.info("Запуск worker'а очереди доставки...")
+        while True:
+            try:
+                ids = self.queue.pending_ids()
+                if not ids:
+                    await asyncio.sleep(1)
+                    continue
+                for mid in ids:
+                    item = self.queue.get(mid)
+                    if not item:
+                        continue
+                    # Защита от параллельного повторного взятия той же записи
+                    await self.queue.set_next_try(mid, time.time() + 3600)
+                    try:
+                        if item['direction'] == 'tg_to_vk':
+                            await self._deliver_tg_to_vk(item)
+                        else:
+                            await self._deliver_vk_to_tg(item)
+                        await self.queue.mark_done(mid)
+                        self._cleanup_payload_files(item)
+                        logger.info(f"✅ Доставлено {mid} ({item['direction']})")
+                    except Exception as e:
+                        await self.queue.mark_failed(mid, str(e))
+                        logger.warning(f"⚠️ Не доставлено {mid}, попытка "
+                                       f"{self.queue.get(mid)['attempts']}: {e}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Ошибка queue worker: {e}", exc_info=True)
+                await asyncio.sleep(2)
+
+    def _cleanup_payload_files(self, item: dict):
+        """Удалить временные файлы payload после успешной доставки."""
+        for att in item.get('payload', {}).get('attachments', []):
+            p = att.get('path')
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+    async def _deliver_tg_to_vk(self, item: dict):
+        payload = item['payload']
+        peer = payload['vk_peer']
+        attachments = []
+        for att in payload.get('attachments', []):
+            path = att.get('path')
+            if not path or not os.path.exists(path):
+                raise RuntimeError(f"Файл потерян: {path} (нужно повторно скачать из TG)")
+            with open(path, 'rb') as f:
+                data = f.read()
+            if att['kind'] == 'photo':
+                resp = await asyncio.to_thread(
+                    self.vk_upload.photo_messages,
+                    peer_id=peer, attachment=io.BytesIO(data),
+                    filename=att.get('filename', 'photo.jpg'))
+                if resp:
+                    attachments.append(f"photo{resp[0]['owner_id']}_{resp[0]['id']}")
+            elif att['kind'] == 'doc':
+                resp = await asyncio.to_thread(
+                    self.vk_upload.document_messages,
+                    peer_id=peer, doc=io.BytesIO(data),
+                    title=att.get('filename', 'document'))
+                if resp and 'doc' in resp:
+                    d = resp['doc']
+                    attachments.append(f"doc{d['owner_id']}_{d['id']}")
+            elif att['kind'] == 'video':
+                suffix = os.path.splitext(att.get('filename', '.mp4'))[1] or '.mp4'
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                    tmp.write(data)
+                    tmp_path = tmp.name
+                try:
+                    resp = await asyncio.to_thread(
+                        self.vk_upload.video, video_file=tmp_path,
+                        name=att.get('filename', 'video'), description='')
+                    if resp and 'owner_id' in resp and 'video_id' in resp:
+                        attachments.append(f"video{resp['owner_id']}_{resp['video_id']}")
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+        text = payload.get('text', '')
+        if not text and not attachments:
+            return
+        await asyncio.to_thread(self._send_vk_raw, peer, text, attachments)
+
+    def _send_vk_raw(self, peer_id: int, text: str, attachments: list = None):
+        params = {'peer_id': peer_id, 'random_id': get_random_id()}
+        if text:
+            params['message'] = text
+        if attachments:
+            params['attachment'] = ','.join(attachments)
+        self.vk.messages.send(**params)
+
+    async def _deliver_vk_to_tg(self, item: dict):
+        payload = item['payload']
+        chat_id = payload['tg_chat']
+        text = payload.get('text', '')
+        if text:
+            await self.tg_bot.send_message(chat_id, text)
+        for attachment in payload.get('attachments', []):
+            await self._forward_vk_attachment_to_tg(attachment, chat_id)
+
+    async def _forward_vk_attachment_to_tg(self, attachment: dict, chat_id: int):
+        att_type = attachment.get('type')
+        obj = attachment.get(att_type) or {}
+
+        if att_type == 'photo':
+            sizes = obj.get('sizes', [])
+            if sizes:
+                best = max(sizes, key=lambda s: s.get('width', 0) * s.get('height', 0))
+                url = best.get('url')
+                if url:
+                    data = await self._http_get(url)
+                    if data:
+                        await self.tg_bot.send_photo(
+                            chat_id, types.BufferedInputFile(data, filename='photo.jpg'))
+                        return
+                    await self.tg_bot.send_message(chat_id, f"🖼 Фото: {url}")
+
+        elif att_type == 'video':
+            owner_id, video_id = obj.get('owner_id'), obj.get('id')
+            link = f"https://vk.com/video{owner_id}_{video_id}"
+            if obj.get('access_key'):
+                link += f"?access_key={obj['access_key']}"
+            await self.tg_bot.send_message(chat_id, f"🎬 {obj.get('title', 'Видео')}\n{link}")
+
+        elif att_type == 'doc':
+            url, title = obj.get('url'), obj.get('title', 'Документ')
+            if url:
+                data = await self._http_get(url)
+                if data and len(data) <= MAX_FILE_SIZE_TG:
+                    await self.tg_bot.send_document(
+                        chat_id, types.BufferedInputFile(data, filename=title))
+                    return
+                await self.tg_bot.send_message(chat_id, f"📎 {title}\n{url}")
+
+        elif att_type == 'audio':
+            url = obj.get('url')
+            title, artist = obj.get('title', 'Аудио'), obj.get('artist', '')
+            if url:
+                data = await self._http_get(url)
+                if data and len(data) <= MAX_FILE_SIZE_TG:
+                    await self.tg_bot.send_audio(
+                        chat_id, types.BufferedInputFile(data, filename=f"{artist}-{title}.mp3"),
+                        title=title, performer=artist)
+                    return
+                await self.tg_bot.send_message(chat_id, f"🎵 {artist} - {title}\n{url}")
+            else:
+                await self.tg_bot.send_message(chat_id, f"🎵 {artist} - {title}")
+
+        elif att_type == 'sticker':
+            images = obj.get('images', [])
+            if images:
+                best = max(images, key=lambda s: s.get('width', 0) * s.get('height', 0))
+                url = best.get('url')
+                if url:
+                    data = await self._http_get(url)
+                    if data:
+                        await self.tg_bot.send_sticker(
+                            chat_id, types.BufferedInputFile(data, filename='sticker.webp'))
+                        return
+                    await self.tg_bot.send_message(chat_id, f"💬 Стикер: {url}")
+
+        elif att_type == 'wall':
+            wall_text = obj.get('text', '')
+            await self.tg_bot.send_message(
+                chat_id, f"📝 Запись со стены:\n{wall_text}" if wall_text else "📝 Запись со стены")
+
+        elif att_type == 'link':
+            await self.tg_bot.send_message(
+                chat_id, f"🔗 {obj.get('title', 'Ссылка')}\n{obj.get('url', '')}")
+
+    async def _http_get(self, url: str) -> Optional[bytes]:
         try:
-            user_id = event.user_id if hasattr(event, 'user_id') else None
-            if user_id:
-                users = self.vk.users.get(user_ids=user_id)
-                if users:
-                    user = users[0]
-                    return f"{user['first_name']} {user['last_name']}"
+            async with self.http_session.get(url) as response:
+                if response.status == 200:
+                    return await response.read()
         except Exception as e:
-            logger.error(f"Ошибка получения имени пользователя VK: {e}")
-        return "Пользователь VK"
-    
-    def _format_vk_message(self, msg: dict, sender_name: str) -> str:
-        """Форматирование текста сообщения из VK"""
-        parts = []
-        parts.append(f"👤 {sender_name}")
-        
-        text = msg.get('text', '')
-        if text:
-            parts.append(text)
-        
-        return "\n".join(parts) if parts else ""
-    
-    async def _forward_vk_attachments_to_tg(self, msg: dict, chat_id: int, text: str):
-        """Пересылка вложений из VK в Telegram"""
-        attachments = msg.get('attachments', [])
-        
-        has_attachments = len(attachments) > 0
-        
-        if not text and not has_attachments:
-            return
-        
-        # Если есть только текст и нет вложений
-        if not has_attachments:
-            await self.tg_bot.send_message(chat_id, text)
-            return
-        
-        # Отправляем текст первым (если есть)
-        if text:
-            await self.tg_bot.send_message(chat_id, text)
-        
-        # Обрабатываем вложения
-        for attachment in attachments:
-            try:
-                att_type = attachment.get('type')
-                
-                if att_type == 'photo':
-                    await self._send_vk_photo_to_tg(attachment['photo'], chat_id)
-                
-                elif att_type == 'video':
-                    await self._send_vk_video_to_tg(attachment['video'], chat_id)
-                
-                elif att_type == 'doc':
-                    await self._send_vk_doc_to_tg(attachment['doc'], chat_id)
-                
-                elif att_type == 'audio':
-                    await self._send_vk_audio_to_tg(attachment['audio'], chat_id)
-                
-                elif att_type == 'sticker':
-                    await self._send_vk_sticker_to_tg(attachment['sticker'], chat_id)
-                
-                elif att_type == 'wall':
-                    wall = attachment['wall']
-                    wall_text = wall.get('text', '')
-                    await self.tg_bot.send_message(
-                        chat_id,
-                        f"📝 Запись со стены:\n{wall_text}" if wall_text else "📝 Запись со стены"
-                    )
-                
-                elif att_type == 'link':
-                    link = attachment['link']
-                    await self.tg_bot.send_message(
-                        chat_id,
-                        f"🔗 {link.get('title', 'Ссылка')}\n{link.get('url', '')}"
-                    )
-                
-            except Exception as e:
-                logger.error(f"Ошибка обработки вложения VK: {e}")
-    
-    async def _send_vk_photo_to_tg(self, photo: dict, chat_id: int):
-        """Отправка фото из VK в Telegram"""
-        sizes = photo.get('sizes', [])
-        if sizes:
-            # Берём фото максимального размера
-            best = max(sizes, key=lambda s: s.get('width', 0) * s.get('height', 0))
-            url = best.get('url', '')
-            if url:
-                await self.tg_bot.send_photo(chat_id, url)
-    
-    async def _send_vk_video_to_tg(self, video: dict, chat_id: int):
-        """Отправка видео из VK в Telegram"""
-        # VK видео обычно отправляем как ссылку
-        owner_id = video.get('owner_id')
-        video_id = video.get('id')
-        title = video.get('title', 'Видео')
-        access_key = video.get('access_key', '')
-        
-        link = f"https://vk.com/video{owner_id}_{video_id}"
-        if access_key:
-            link += f"?access_key={access_key}"
-        
-        await self.tg_bot.send_message(chat_id, f"🎬 {title}\n{link}")
-    
-    async def _send_vk_doc_to_tg(self, doc: dict, chat_id: int):
-        """Отправка документа из VK в Telegram"""
-        url = doc.get('url', '')
-        title = doc.get('title', 'Документ')
-        
-        if url:
-            try:
-                # Скачиваем документ и отправляем
-                async with self.http_session.get(url) as response:
-                    if response.status == 200:
-                        file_data = await response.read()
-                        doc_file = types.BufferedInputFile(file_data, filename=title)
-                        await self.tg_bot.send_document(chat_id, doc_file)
-                        return
-            except Exception as e:
-                logger.error(f"Ошибка скачивания документа VK: {e}")
-            
-            # Если не удалось скачать, отправляем ссылку
-            await self.tg_bot.send_message(chat_id, f"📎 {title}\n{url}")
-    
-    async def _send_vk_audio_to_tg(self, audio: dict, chat_id: int):
-        """Отправка аудио из VK в Telegram"""
-        title = audio.get('title', 'Аудио')
-        artist = audio.get('artist', '')
-        url = audio.get('url', '')
-        
-        if url:
-            try:
-                async with self.http_session.get(url) as response:
-                    if response.status == 200:
-                        file_data = await response.read()
-                        audio_file = types.BufferedInputFile(file_data, filename=f"{artist} - {title}.mp3")
-                        await self.tg_bot.send_audio(chat_id, audio_file, title=title, performer=artist)
-                        return
-            except Exception as e:
-                logger.error(f"Ошибка скачивания аудио VK: {e}")
-        
-        await self.tg_bot.send_message(chat_id, f"🎵 {artist} - {title}")
-    
-    async def _send_vk_sticker_to_tg(self, sticker: dict, chat_id: int):
-        """Отправка стикера из VK в Telegram"""
-        images = sticker.get('images', [])
-        if images:
-            best = max(images, key=lambda s: s.get('width', 0) * s.get('height', 0))
-            url = best.get('url', '')
-            if url:
-                await self.tg_bot.send_photo(chat_id, url)
+            logger.error(f"Ошибка скачивания {url}: {e}")
+            raise  # пусть очередь повторит позже
+        return None
 
 
 async def main():
-    """Точка входа"""
     config = Config()
-    
     if not config.validate():
         logger.error("Конфигурация невалидна! Проверьте переменные окружения.")
         return
-    
     bot = BridgeBot(config)
-    
     try:
         await bot.start()
     except KeyboardInterrupt:
