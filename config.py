@@ -17,6 +17,13 @@ class Config:
 
         # VK
         self.VK_TOKEN = os.getenv('VK_TOKEN', '')
+        vk_group_id = os.getenv('VK_GROUP_ID', '').strip()
+        try:
+            self.VK_GROUP_ID = int(vk_group_id) if vk_group_id else None
+            self.VK_GROUP_ID_INVALID = False
+        except ValueError:
+            self.VK_GROUP_ID = None
+            self.VK_GROUP_ID_INVALID = True
 
         # Администраторы (Telegram user id), которым доступны команды управления
         # Формат: "123456789,987654321"
@@ -84,6 +91,10 @@ class Config:
 
         if not self.VK_TOKEN:
             errors.append("VK_TOKEN не установлен")
+
+        if self.VK_GROUP_ID_INVALID or (
+                self.VK_GROUP_ID is not None and self.VK_GROUP_ID <= 0):
+            errors.append("VK_GROUP_ID должен быть положительным числом")
 
         # Пары чатов теперь можно добавлять на ходу через /pair,
         # поэтому пустой список — не фатальная ошибка.

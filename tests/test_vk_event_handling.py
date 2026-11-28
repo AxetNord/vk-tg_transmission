@@ -3,12 +3,47 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from vk_api.bot_longpoll import VkBotMessageEvent
 from vk_api.longpoll import Event
 
 from bot import BridgeBot
 
 
 class VkEventHandlingTests(unittest.TestCase):
+    def test_pairs_vk_conversation_when_token_arrives_as_longpoll_event(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.pair_tokens = SimpleNamespace(consume=Mock(return_value={
+            'telegram_chat_id': -100123,
+            'name': 'Test chat',
+        }))
+        bot.chats = Mock()
+        bot.chats.find_by_tg.return_value = None
+        bot.chats.find_by_vk.return_value = None
+        bot.chats.add = AsyncMock(return_value=(True, 'Беседа сопряжена.'))
+        bot.tg_bot = SimpleNamespace(send_message=AsyncMock())
+        bot._send_vk_raw = Mock()
+        event = VkBotMessageEvent({
+            'type': 'message_new',
+            'object': {
+                'message': {
+                    'id': 123,
+                    'from_id': 42,
+                    'peer_id': 2000000001,
+                    'text': 'PAIR-TESTTOKEN',
+                    'attachments': [],
+                },
+            },
+            'group_id': 987654321,
+        })
+
+        asyncio.run(bot._handle_vk_event(event))
+
+        bot.chats.add.assert_awaited_once_with('Test chat', -100123, 2000000001)
+        bot._send_vk_raw.assert_called_once_with(
+            2000000001,
+            '✅ Беседа сопряжена.',
+        )
+
     def test_handles_longpoll_event_with_list_raw(self):
         bot = BridgeBot.__new__(BridgeBot)
         bot.chats = Mock()

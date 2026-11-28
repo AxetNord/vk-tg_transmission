@@ -25,6 +25,7 @@ from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
 from vk_api import VkApi
 from vk_api.longpoll import VkLongPoll, VkEventType
+from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.upload import VkUpload
 from vk_api.utils import get_random_id
 
@@ -58,7 +59,13 @@ class BridgeBot:
         self.vk_session = VkApi(token=config.VK_TOKEN)
         self.vk = self.vk_session.get_api()
         self.vk_upload = VkUpload(self.vk_session)
-        self.vk_longpoll = VkLongPoll(self.vk_session)
+        if config.VK_GROUP_ID:
+            self.vk_longpoll = VkBotLongPoll(
+                self.vk_session, group_id=config.VK_GROUP_ID)
+            logger.info("Используется VK Bot Long Poll сообщества %s", config.VK_GROUP_ID)
+        else:
+            self.vk_longpoll = VkLongPoll(self.vk_session)
+            logger.info("Используется пользовательский VK Long Poll")
 
         self.http_session: Optional[aiohttp.ClientSession] = None
 
@@ -347,7 +354,9 @@ class BridgeBot:
                 loop = asyncio.get_running_loop()
                 def listen():
                     for event in self.vk_longpoll.listen():
-                        if event.type == VkEventType.MESSAGE_NEW:
+                        if event.type in (
+                                VkEventType.MESSAGE_NEW,
+                                VkBotEventType.MESSAGE_NEW):
                             asyncio.run_coroutine_threadsafe(self._handle_vk_event(event), loop)
                 await asyncio.to_thread(listen)
             except Exception as e:
@@ -359,7 +368,28 @@ class BridgeBot:
             if getattr(event, 'out', False):
                 return
             raw_event = getattr(event, 'raw', {}) or {}
-            if isinstance(raw_event, list):
+            peer_id = None
+            if (isinstance(raw_event, dict)
+                    and isinstance(raw_event.get('object'), dict)):
+                message = raw_event['object'].get('message')
+                if not isinstance(message, dict):
+                    logger.warning("Пропускаю VK Bot Long Poll событие без message")
+                    return
+                from_id = message.get('from_id')
+                group_id = raw_event.get('group_id')
+                raw = {
+                    'id': message.get('id'),
+                    'out': bool(message.get('out')) or (
+                        isinstance(from_id, int)
+                        and isinstance(group_id, int)
+                        and from_id == -group_id
+                    ),
+                    'from_id': from_id,
+                    'text': message.get('text', ''),
+                    'attachments': message.get('attachments', []),
+                }
+                peer_id = message.get('peer_id')
+            elif isinstance(raw_event, list):
                 raw = {
                     'id': getattr(event, 'message_id', None),
                     'out': getattr(event, 'from_me', False),
@@ -377,7 +407,12 @@ class BridgeBot:
                 return
             if raw.get('out'):
                 return
-            peer_id = event.peer_id
+            peer_id = getattr(event, 'peer_id', None) or peer_id
+            if peer_id is None:
+                logger.warning("Пропускаю VK событие без peer_id")
+                return
+            peer_id = int(peer_id)
+            logger.info("Получено сообщение VK: peer_id=%s, id=%s", peer_id, raw.get('id'))
             if await self._handle_vk_control_event(event, peer_id, raw):
                 return
             tg_chat = self.chats.get_tg_chat(peer_id)
