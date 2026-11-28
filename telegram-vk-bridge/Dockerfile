@@ -1,0 +1,26 @@
+FROM python:3.11-slim
+
+# Установка системных зависимостей
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    && rm -rf /var/lib/apt/lists/*
+
+# Создание рабочей директории
+WORKDIR /app
+
+# Копирование зависимостей и установка
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Копирование исходного кода
+COPY . .
+
+# Создание директории для данных
+RUN mkdir -p /app/data
+
+# Переменные окружения по умолчанию
+ENV PYTHONUNBUFFERED=1
+ENV CHAT_MAPPINGS_FILE=/app/data/chat_mappings.json
+
+# Запуск бота
+CMD ["python", "bot.py"]
