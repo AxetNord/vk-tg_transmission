@@ -358,7 +358,23 @@ class BridgeBot:
         try:
             if getattr(event, 'out', False):
                 return
-            raw = getattr(event, 'raw', {}) or {}
+            raw_event = getattr(event, 'raw', {}) or {}
+            if isinstance(raw_event, list):
+                raw = {
+                    'id': getattr(event, 'message_id', None),
+                    'out': getattr(event, 'from_me', False),
+                    'from_id': getattr(event, 'user_id', None),
+                    'text': getattr(event, 'text', ''),
+                    'attachments': getattr(event, 'attachments', []),
+                }
+            elif isinstance(raw_event, dict):
+                raw = raw_event
+            else:
+                logger.warning(
+                    "Пропускаю событие VK с неподдерживаемым форматом raw: %s",
+                    type(raw_event).__name__,
+                )
+                return
             if raw.get('out'):
                 return
             peer_id = event.peer_id
