@@ -357,6 +357,13 @@ class BridgeBot:
             logger.error(f"Ошибка скачивания файла из TG: {e}")
         return None
 
+    # ==================== TG -> VK ====================
+
+    async def _run_telegram(self):
+        logger.info("Запуск Telegram поллинга...")
+        await self.tg_bot.delete_webhook(drop_pending_updates=False)
+        await self.tg_dp.start_polling(self.tg_bot, allowed_updates=["message", "edited_message"])
+
     # ==================== VK -> TG ====================
 
     async def _run_vk_listener(self):
