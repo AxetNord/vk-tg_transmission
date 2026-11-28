@@ -27,6 +27,14 @@ class Config:
             if part.lstrip('-').isdigit():
                 self.ADMIN_USER_IDS.add(int(part))
 
+        # Администраторы ВКонтакте (VK user ID), которым доступны команды в VK
+        vk_admins_str = os.getenv('VK_ADMIN_USER_IDS', '')
+        self.VK_ADMIN_USER_IDS = set()
+        for part in vk_admins_str.replace(';', ',').split(','):
+            part = part.strip()
+            if part.lstrip('-').isdigit():
+                self.VK_ADMIN_USER_IDS.add(int(part))
+
         # Каталоги/файлы для persist-состояния
         self.DATA_DIR = os.getenv('DATA_DIR', 'data')
         self.CHAT_MAPPINGS_FILE = os.getenv(
@@ -77,15 +85,18 @@ class Config:
         if not self.VK_TOKEN:
             errors.append("VK_TOKEN не установлен")
 
-        # Пары чатов теперь можно добавлять на ходу через /addpair,
+        # Пары чатов теперь можно добавлять на ходу через /pair,
         # поэтому пустой список — не фатальная ошибка.
         if not self.CHAT_MAPPINGS:
             logger.warning("Маппинги чатов не настроены. Добавьте пару командой "
-                           "/addpair <vk_chat_id> из Telegram-чата.")
+                           "/pair в нужном Telegram-чате.")
 
         if not self.ADMIN_USER_IDS:
-            logger.warning("ADMIN_USER_IDS не задан — команды управления будут недоступны. "
+            logger.warning("ADMIN_USER_IDS не задан — команды управления из Telegram недоступны. "
                            "Укажите свой Telegram user id в переменной окружения.")
+
+        if not self.VK_ADMIN_USER_IDS:
+            logger.warning("VK_ADMIN_USER_IDS не задан — команды управления из VK будут недоступны.")
 
         for error in errors:
             logger.error(error)
@@ -97,5 +108,6 @@ class Config:
             f"Config(TELEGRAM_BOT_TOKEN={'set' if self.TELEGRAM_BOT_TOKEN else 'NOT SET'}, "
             f"VK_TOKEN={'set' if self.VK_TOKEN else 'NOT SET'}, "
             f"CHAT_MAPPINGS={len(self.CHAT_MAPPINGS)} mappings, "
-            f"ADMINS={len(self.ADMIN_USER_IDS)})"
+            f"ADMINS={len(self.ADMIN_USER_IDS)}, "
+            f"VK_ADMINS={len(self.VK_ADMIN_USER_IDS)})"
         )

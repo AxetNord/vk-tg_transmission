@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from typing import Dict, List, Optional, Tuple
@@ -117,6 +118,37 @@ class ChatStore:
 
     def list_mappings(self) -> List[dict]:
         return list(self.mappings)
+
+
+class PairingTokenStore:
+    """Хранилище одноразовых токенов сопряжения до их истечения."""
+
+    def __init__(self):
+        self._tokens: Dict[str, dict] = {}
+
+    def create(self, telegram_chat_id: int, name: str, ttl_seconds: int) -> str:
+        self._purge_expired()
+        while True:
+            token = f"PAIR-{secrets.token_hex(16).upper()}"
+            if token not in self._tokens:
+                break
+        self._tokens[token] = {
+            'telegram_chat_id': telegram_chat_id,
+            'name': name,
+            'expires_at': time.time() + ttl_seconds,
+        }
+        return token
+
+    def consume(self, token: str) -> Optional[dict]:
+        self._purge_expired()
+        return self._tokens.pop(token.upper(), None)
+
+    def _purge_expired(self):
+        now = time.time()
+        self._tokens = {
+            token: pairing for token, pairing in self._tokens.items()
+            if pairing['expires_at'] > now
+        }
 
 
 class QueueStore:

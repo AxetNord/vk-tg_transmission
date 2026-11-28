@@ -3,8 +3,7 @@ Telegram <-> VK Bridge Bot (мультипарный, с надёжной дос
 
 Возможности:
 - Несколько пар чатов ВК <-> Telegram одновременно.
-- Управление парами прямо из Telegram (команды /addpair, /delpair, /pairs и т.д.)
-  только для администраторов (ADMIN_USER_IDS).
+- Управление парами из Telegram и VK; права задаются списками администраторов.
 - Надёжная пересылка: каждое сообщение сначала сохраняется в устойчивую очередь на диске
   (persist-first) и удаляется из неё только после успешной доставки.
   При ошибках/простое API сообщения повторяются с экспоненциальной задержкой,
@@ -30,7 +29,7 @@ from vk_api.upload import VkUpload
 from vk_api.utils import get_random_id
 
 from config import Config
-from storage import ChatStore, QueueStore
+from storage import ChatStore, PairingTokenStore, QueueStore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +38,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE_TG = 50 * 1024 * 1024  # лимит Bot API на скачивание/загрузку
+PAIR_TOKEN_TTL_SECONDS = 30 * 60
 
 
 class BridgeBot:
@@ -48,6 +48,7 @@ class BridgeBot:
         # Хранилища (persist на диск)
         self.chats = ChatStore(config.CHAT_MAPPINGS_FILE)
         self.queue = QueueStore(config.QUEUE_DIR)
+        self.pair_tokens = PairingTokenStore()
 
         # Telegram
         self.tg_bot = Bot(token=config.TELEGRAM_BOT_TOKEN)
@@ -65,8 +66,6 @@ class BridgeBot:
         self._seen_tg: Set[str] = set()
         self._seen_vk: Set[str] = set()
         self._seen_order = []  # для усечения
-
-        # Состояние диалога добавления пары не нужно: /addpair сам принимает ID
 
         self._register_handlers()
 
@@ -86,6 +85,9 @@ class BridgeBot:
 
     def _is_admin(self, user_id: int) -> bool:
         return user_id in self.config.ADMIN_USER_IDS
+
+    def _is_vk_admin(self, user_id: int) -> bool:
+        return user_id in self.config.VK_ADMIN_USER_IDS
 
 
     # ==================== Запуск ====================
@@ -112,11 +114,12 @@ class BridgeBot:
         dp.message.register(self.cmd_start, Command('start'))
         dp.message.register(self.cmd_help, Command('help'))
         dp.message.register(self.cmd_pairs, Command('pairs'))
-        dp.message.register(self.cmd_addpair, Command('addpair'))
+        dp.message.register(self.cmd_pair, Command('pair'))
+        dp.message.register(self.cmd_legacy_addpair, Command('addpair'))
+        dp.message.register(self.cmd_legacy_addpair, Command('addpair-force'))
         dp.message.register(self.cmd_delpair, Command('delpair'))
         dp.message.register(self.cmd_status, Command('status'))
         dp.message.register(self.cmd_retry, Command('retry'))
-        dp.message.register(self.cmd_addpair_force, Command('addpair-force'))
         # Пересылка: любые сообщения в привязанных чатах
         dp.message.register(self.handle_telegram_message,
                             F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.PRIVATE}))
@@ -136,7 +139,7 @@ class BridgeBot:
         ]
         if is_adm:
             lines += [
-                "/addpair <vk_chat_id> [название] — привязать текущий Telegram-чат к беседе VK",
+                "/pair — создать одноразовый токен для привязки текущего Telegram-чата к беседе VK",
                 "/delpair <tg_chat_id | vk_chat_id> — отвязать пару",
                 "/status — состояние бота и очередь доставки",
                 "/retry — немедленно повторить все недоставленные сообщения",
@@ -146,55 +149,38 @@ class BridgeBot:
         await message.answer("\n".join(lines))
 
     async def cmd_pairs(self, message: types.Message):
+        await message.answer(self._format_pairs(message.chat.id))
+
+    def _format_pairs(self, active_tg_chat_id: Optional[int] = None) -> str:
         mappings = self.chats.list_mappings()
         if not mappings:
-            await message.answer("Пары чатов не подключены.\n/addpair <vk_chat_id> [название]")
-            return
+            return "Пары чатов не подключены."
         lines = ["📋 Подключённые пары:"]
-        for i, m in enumerate(mappings, 1):
-            active = '🟢' if message.chat.id == m['telegram_chat_id'] else '⚪️'
-            lines.append(f"{active} {i}. «{m.get('name', '')}»\n"
-                         f"   TG: {m['telegram_chat_id']} ↔ VK: {m['vk_chat_id']}")
-        await message.answer("\n".join(lines))
+        for i, mapping in enumerate(mappings, 1):
+            active = ('🟢' if active_tg_chat_id == mapping['telegram_chat_id'] else '⚪️') \
+                if active_tg_chat_id is not None else "•"
+            lines.append(f"{active} {i}. «{mapping.get('name', '')}»\n"
+                         f"   TG: {mapping['telegram_chat_id']} ↔ VK: {mapping['vk_chat_id']}")
+        return "\n".join(lines)
 
-    async def cmd_addpair(self, message: types.Message, command: CommandObject):
+    async def cmd_pair(self, message: types.Message):
         if not self._is_admin(message.from_user.id):
             await message.answer("⛔ Только для администраторов.")
             return
-        args = (command.args or '').split(maxsplit=1)
-        if not args or not args[0].lstrip('-').isdigit():
-            await message.answer("Формат: /addpair <vk_chat_id> [название]\n"
-                                 "ID беседы VK начинается с 2000000001.")
+        if self.chats.find_by_tg(message.chat.id):
+            await message.answer("Этот Telegram-чат уже сопряжён. Сначала удалите существующую пару.")
             return
-        vk_chat_id = int(args[0])
-        name = args[1].strip() if len(args) > 1 else ''
-        tg_chat_id = message.chat.id
+        chat_name = message.chat.title or str(message.chat.id)
+        token = self.pair_tokens.create(
+            message.chat.id, chat_name, PAIR_TOKEN_TTL_SECONDS)
+        await message.answer(
+            f"Токен сопряжения: {token}\n"
+            "Отправьте его отдельным сообщением в нужную беседу VK в течение 30 минут. "
+            "Токен одноразовый.")
 
-        # Проверим, что такой беседы VK нет в других парах, и попробуем получить её название
-        vk_title = ''
-        try:
-            info = await asyncio.to_thread(
-                self.vk.messages.getConversationsById, peer_ids=vk_chat_id)
-            conversations = info.get('items', [])
-            if not conversations:
-                raise ValueError(f"Беседа VK {vk_chat_id} не найдена.")
-            vk_title = conversations[0].get('chat_settings', {}).get('title', '')
-        except Exception as e:
-            await message.answer(f"⚠️ Не удалось получить информацию о беседе VK {vk_chat_id}: {e}.\n"
-                                 "Если уверены в ID, добавьте вслепую: /addpair-force " + str(vk_chat_id))
-            return
-
-        ok, msg = await self.chats.add(name or vk_title or f"pair_{vk_chat_id}", tg_chat_id, vk_chat_id)
-        if ok:
-            await message.answer(f"✅ {msg}\nTG {tg_chat_id} ↔ VK {vk_chat_id} ({vk_title})")
-            # Тестовое сообщение в VK
-            try:
-                await asyncio.to_thread(self._send_vk_raw, vk_chat_id,
-                                        f"🔗 Мост установлен. Чат Telegram: {message.chat.title or message.chat.id}")
-            except Exception as e:
-                logger.warning(f"Тест в VK не отправлен: {e}")
-        else:
-            await message.answer(f"❌ {msg}")
+    async def cmd_legacy_addpair(self, message: types.Message):
+        await message.answer("Прямая привязка по ID отключена. "
+                             "Используйте /pair, затем отправьте выданный токен в беседу VK.")
 
     async def cmd_delpair(self, message: types.Message, command: CommandObject):
         if not self._is_admin(message.from_user.id):
@@ -232,21 +218,6 @@ class BridgeBot:
             await self.queue.set_next_try(mid, 0)
             count += 1
         await message.answer(f"🔄 Повтор для {count} сообщений поставлен в очередь.")
-
-    async def cmd_addpair_force(self, message: types.Message, command: CommandObject):
-        """/addpair-force <vk_chat_id> — добавить пару без проверки беседы VK."""
-        if not self._is_admin(message.from_user.id):
-            await message.answer("⛔ Только для администраторов.")
-            return
-        args = (command.args or '').split(maxsplit=1)
-        if not args or not args[0].lstrip('-').isdigit():
-            await message.answer("Формат: /addpair-force <vk_chat_id> [название]")
-            return
-        vk_chat_id = int(args[0])
-        name = args[1].strip() if len(args) > 1 else ''
-        ok, msg = await self.chats.add(name or f"pair_{vk_chat_id}", message.chat.id, vk_chat_id)
-        await message.answer(("✅ " if ok else "❌ ") + msg +
-                             f"\nTG {message.chat.id} ↔ VK {vk_chat_id}")
 
     # ==================== TG -> VK ====================
 
@@ -391,6 +362,8 @@ class BridgeBot:
             if raw.get('out'):
                 return
             peer_id = event.peer_id
+            if await self._handle_vk_control_event(event, peer_id, raw):
+                return
             tg_chat = self.chats.get_tg_chat(peer_id)
             if tg_chat is None:
                 return
@@ -437,6 +410,89 @@ class BridgeBot:
             logger.info(f"VK {peer_id}#{vk_msg_id} → очередь TG {tg_chat}")
         except Exception as e:
             logger.error(f"Ошибка обработки события VK: {e}", exc_info=True)
+
+    async def _handle_vk_control_event(self, event, peer_id: int, raw: dict) -> bool:
+        text = (getattr(event, 'text', '') or raw.get('text', '')).strip()
+        if not text:
+            return False
+
+        token = text.upper()
+        if token.startswith('PAIR-'):
+            pairing = self.pair_tokens.consume(token)
+            if pairing is None:
+                await asyncio.to_thread(
+                    self._send_vk_raw, peer_id,
+                    "⚠️ Токен сопряжения недействителен, уже использован или истёк.")
+                return True
+
+            tg_chat_id = pairing['telegram_chat_id']
+            if self.chats.find_by_tg(tg_chat_id):
+                result = "⚠️ Этот Telegram-чат уже сопряжён."
+                paired = False
+            elif self.chats.find_by_vk(peer_id):
+                result = "⚠️ Эта беседа VK уже сопряжена."
+                paired = False
+            else:
+                paired, result = await self.chats.add(
+                    pairing['name'] or f"pair_{peer_id}", tg_chat_id, peer_id)
+                if paired:
+                    try:
+                        await self.tg_bot.send_message(
+                            tg_chat_id,
+                            f"✅ Беседа VK {peer_id} сопряжена с этим Telegram-чатом.")
+                    except Exception as e:
+                        logger.warning(f"Не удалось отправить подтверждение сопряжения в TG: {e}")
+            await asyncio.to_thread(
+                self._send_vk_raw, peer_id,
+                f"{'✅' if paired else '⚠️'} {result}")
+            return True
+
+        command_parts = text.split(maxsplit=1)
+        command = command_parts[0].split('@', 1)[0].lower()
+        if command not in {'/help', '/pairs', '/delpair', '/status', '/retry'}:
+            return False
+
+        sender_id = getattr(event, 'from_id', None) or raw.get('from_id')
+        try:
+            sender_id = int(sender_id)
+        except (TypeError, ValueError):
+            sender_id = None
+        if sender_id is None or not self._is_vk_admin(sender_id):
+            response = "⛔ Команды управления доступны только администраторам VK."
+        elif command == '/help':
+            response = ("Команды управления:\n/pairs — список пар\n"
+                        "/delpair <TG chat ID или VK peer_id> — удалить пару\n"
+                        "/status — состояние бота\n/retry — повторить доставку")
+        elif command == '/pairs':
+            response = self._format_pairs()
+        elif command == '/delpair':
+            args = command_parts[1].split() if len(command_parts) > 1 else []
+            if len(args) != 1:
+                response = "Формат: /delpair <TG chat ID или VK peer_id>"
+            else:
+                try:
+                    chat_id = int(args[0])
+                except ValueError:
+                    response = "ID чата должен быть целым числом."
+                else:
+                    ok, result = await self.chats.remove(
+                        tg_chat_id=chat_id, vk_chat_id=chat_id)
+                    response = f"{'✅' if ok else '⚠️'} {result}"
+        elif command == '/status':
+            status = self.queue.stats()
+            response = (f"📊 Пар чатов: {len(self.chats.list_mappings())}\n"
+                        f"Очередь доставки: {status['pending']}")
+            if status.get('oldest'):
+                response += f"\nСтарейшее в очереди: {int(time.time() - status['oldest'])} сек."
+        else:
+            count = 0
+            for message_id in list(self.queue.items.keys()):
+                await self.queue.set_next_try(message_id, 0)
+                count += 1
+            response = f"🔄 Повтор для {count} сообщений поставлен в очередь."
+
+        await asyncio.to_thread(self._send_vk_raw, peer_id, response)
+        return True
 
     # ==================== ОЧЕРЕДЬ ДОСТАВКИ ====================
 
