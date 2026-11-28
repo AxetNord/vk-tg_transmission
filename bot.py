@@ -604,14 +604,13 @@ class BridgeBot:
             if att['kind'] == 'photo':
                 resp = await asyncio.to_thread(
                     self.vk_upload.photo_messages,
-                    peer_id=peer, attachment=io.BytesIO(data),
-                    filename=att.get('filename', 'photo.jpg'))
+                    photos=path, peer_id=peer)
                 if resp:
                     attachments.append(f"photo{resp[0]['owner_id']}_{resp[0]['id']}")
             elif att['kind'] == 'doc':
                 resp = await asyncio.to_thread(
-                    self.vk_upload.document_messages,
-                    peer_id=peer, doc=io.BytesIO(data),
+                    self.vk_upload.document_message,
+                    peer_id=peer, doc=path,
                     title=att.get('filename', 'document'))
                 if resp and 'doc' in resp:
                     d = resp['doc']

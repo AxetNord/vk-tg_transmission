@@ -1,4 +1,6 @@
 import asyncio
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -10,6 +12,49 @@ from bot import BridgeBot
 
 
 class VkEventHandlingTests(unittest.TestCase):
+    def test_uploads_photos_and_documents_with_vk_api_parameters(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.vk_upload = SimpleNamespace(
+            photo_messages=Mock(return_value=[{'owner_id': 7, 'id': 8}]),
+            document_message=Mock(return_value={
+                'doc': {'owner_id': 9, 'id': 10},
+            }),
+        )
+        bot._send_vk_raw = Mock()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            photo_path = os.path.join(temp_dir, 'photo.png')
+            document_path = os.path.join(temp_dir, 'document.pdf')
+            with open(photo_path, 'wb') as photo_file:
+                photo_file.write(b'photo data')
+            with open(document_path, 'wb') as document_file:
+                document_file.write(b'document data')
+
+            asyncio.run(bot._deliver_tg_to_vk({
+                'payload': {
+                    'vk_peer': 2000000001,
+                    'text': 'files',
+                    'attachments': [
+                        {'kind': 'photo', 'path': photo_path, 'filename': 'photo.png'},
+                        {'kind': 'doc', 'path': document_path, 'filename': 'document.pdf'},
+                    ],
+                },
+            }))
+
+        bot.vk_upload.photo_messages.assert_called_once_with(
+            photos=photo_path,
+            peer_id=2000000001,
+        )
+        bot.vk_upload.document_message.assert_called_once_with(
+            peer_id=2000000001,
+            doc=document_path,
+            title='document.pdf',
+        )
+        bot._send_vk_raw.assert_called_once_with(
+            2000000001,
+            'files',
+            ['photo7_8', 'doc9_10'],
+        )
+
     def test_pairs_vk_conversation_when_token_arrives_as_longpoll_event(self):
         bot = BridgeBot.__new__(BridgeBot)
         bot.pair_tokens = SimpleNamespace(consume=Mock(return_value={
