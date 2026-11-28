@@ -1,0 +1,10 @@
+[
+    {
+        "telegram_chat_id": -1001234567890,
+        "vk_chat_id": 2000000001
+    },
+    {
+        "telegram_chat_id": -1009876543210,
+        "vk_chat_id": 2000000002
+    }
+]
