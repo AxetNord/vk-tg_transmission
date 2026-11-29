@@ -55,6 +55,40 @@ class VkEventHandlingTests(unittest.TestCase):
             ['photo7_8', 'doc9_10'],
         )
 
+    def test_uploads_video_as_document_with_community_vk_uploader(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.vk_upload = SimpleNamespace(document_message=Mock(return_value={
+            'doc': {'owner_id': 7, 'id': 8},
+        }))
+        bot._send_vk_raw = Mock()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = os.path.join(temp_dir, 'video.mp4')
+            with open(video_path, 'wb') as video_file:
+                video_file.write(b'video data')
+
+            asyncio.run(bot._deliver_tg_to_vk({
+                'payload': {
+                    'vk_peer': 2000000001,
+                    'text': 'video',
+                    'attachments': [{
+                        'kind': 'video',
+                        'path': video_path,
+                        'filename': 'video.mp4',
+                    }],
+                },
+            }))
+
+        bot.vk_upload.document_message.assert_called_once_with(
+            peer_id=2000000001,
+            doc=video_path,
+            title='video.mp4',
+        )
+        bot._send_vk_raw.assert_called_once_with(
+            2000000001,
+            'video',
+            ['doc7_8'],
+        )
+
     def test_pairs_vk_conversation_when_token_arrives_as_longpoll_event(self):
         bot = BridgeBot.__new__(BridgeBot)
         bot.pair_tokens = SimpleNamespace(consume=Mock(return_value={

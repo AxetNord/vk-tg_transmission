@@ -15,7 +15,6 @@ import asyncio
 import io
 import logging
 import os
-import tempfile
 import time
 from typing import Optional, Set
 
@@ -625,8 +624,6 @@ class BridgeBot:
             path = att.get('path')
             if not path or not os.path.exists(path):
                 raise RuntimeError(f"Файл потерян: {path} (нужно повторно скачать из TG)")
-            with open(path, 'rb') as f:
-                data = f.read()
             if att['kind'] == 'photo':
                 resp = await asyncio.to_thread(
                     self.vk_upload.photo_messages,
@@ -642,21 +639,13 @@ class BridgeBot:
                     d = resp['doc']
                     attachments.append(f"doc{d['owner_id']}_{d['id']}")
             elif att['kind'] == 'video':
-                suffix = os.path.splitext(att.get('filename', '.mp4'))[1] or '.mp4'
-                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                    tmp.write(data)
-                    tmp_path = tmp.name
-                try:
-                    resp = await asyncio.to_thread(
-                        self.vk_upload.video, video_file=tmp_path,
-                        name=att.get('filename', 'video'), description='')
-                    if resp and 'owner_id' in resp and 'video_id' in resp:
-                        attachments.append(f"video{resp['owner_id']}_{resp['video_id']}")
-                finally:
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
+                resp = await asyncio.to_thread(
+                    self.vk_upload.document_message,
+                    peer_id=peer, doc=path,
+                    title=att.get('filename', 'video'))
+                if resp and 'doc' in resp:
+                    d = resp['doc']
+                    attachments.append(f"doc{d['owner_id']}_{d['id']}")
         text = payload.get('text', '')
         if not text and not attachments:
             return
