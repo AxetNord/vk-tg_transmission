@@ -796,15 +796,43 @@ class BridgeBot:
         text = payload.get('text', '')
         if text:
             await self._send_telegram_text(chat_id, text)
-        for attachment in payload.get('attachments', []):
-            await self._forward_vk_attachment_to_tg(attachment, chat_id)
+        await self._forward_vk_attachments_to_tg(
+            payload.get('attachments', []), chat_id)
 
     async def _send_telegram_text(self, chat_id: int, text: str):
         for part in _split_telegram_text(text):
             await self.tg_bot.send_message(chat_id, part)
 
+    async def _forward_vk_attachments_to_tg(
+            self, attachments: list, chat_id: int, photo_batch: list = None):
+        owns_photo_batch = photo_batch is None
+        if owns_photo_batch:
+            photo_batch = []
+        for attachment in attachments or []:
+            if isinstance(attachment, dict):
+                await self._forward_vk_attachment_to_tg(
+                    attachment, chat_id, photo_batch)
+        if owns_photo_batch:
+            await self._flush_vk_photo_batch(chat_id, photo_batch)
+
+    async def _flush_vk_photo_batch(self, chat_id: int, photo_batch: list):
+        if not photo_batch:
+            return
+        if len(photo_batch) == 1:
+            await self.tg_bot.send_photo(chat_id, photo_batch[0])
+        else:
+            await self.tg_bot.send_media_group(
+                chat_id,
+                media=[
+                    types.InputMediaPhoto(media=photo)
+                    for photo in photo_batch
+                ],
+            )
+        photo_batch.clear()
+
     async def _forward_vk_wall_post_to_tg(
-            self, wall: dict, chat_id: int, include_empty: bool = False):
+            self, wall: dict, chat_id: int, photo_batch: list,
+            include_empty: bool = False):
         wall_text = wall.get('text', '')
         nested_attachments = wall.get('attachments', [])
         copy_history = wall.get('copy_history', [])
@@ -815,32 +843,52 @@ class BridgeBot:
         elif include_empty:
             await self._send_telegram_text(chat_id, "📝 Запись со стены")
 
-        for nested_attachment in nested_attachments:
-            if isinstance(nested_attachment, dict):
-                await self._forward_vk_attachment_to_tg(nested_attachment, chat_id)
+        await self._forward_vk_attachments_to_tg(
+            nested_attachments, chat_id, photo_batch)
 
         for copied_post in copy_history:
             if isinstance(copied_post, dict):
-                await self._forward_vk_wall_post_to_tg(copied_post, chat_id)
+                await self._forward_vk_wall_post_to_tg(
+                    copied_post, chat_id, photo_batch)
 
-    async def _forward_vk_attachment_to_tg(self, attachment: dict, chat_id: int):
+    async def _forward_vk_attachment_to_tg(
+            self, attachment: dict, chat_id: int, photo_batch: list = None):
+        owns_photo_batch = photo_batch is None
+        if owns_photo_batch:
+            photo_batch = []
         att_type = attachment.get('type')
         obj = attachment.get(att_type) or {}
 
         if att_type == 'photo':
             sizes = obj.get('sizes', [])
+            url = None
             if sizes:
                 best = max(sizes, key=lambda s: s.get('width', 0) * s.get('height', 0))
                 url = best.get('url')
-                if url:
-                    data = await self._http_get(url)
-                    if data:
-                        await self.tg_bot.send_photo(
-                            chat_id, types.BufferedInputFile(data, filename='photo.jpg'))
-                        return
+            if url:
+                data = await self._http_get(url)
+                if data:
+                    photo_batch.append(
+                        types.BufferedInputFile(data, filename='photo.jpg'))
+                    if len(photo_batch) == 10:
+                        await self._flush_vk_photo_batch(chat_id, photo_batch)
+                else:
+                    await self._flush_vk_photo_batch(chat_id, photo_batch)
                     await self._send_telegram_text(chat_id, f"🖼 Фото: {url}")
+            if owns_photo_batch:
+                await self._flush_vk_photo_batch(chat_id, photo_batch)
+            return
 
-        elif att_type == 'video':
+        if att_type == 'wall':
+            await self._forward_vk_wall_post_to_tg(
+                obj, chat_id, photo_batch, include_empty=True)
+            if owns_photo_batch:
+                await self._flush_vk_photo_batch(chat_id, photo_batch)
+            return
+
+        await self._flush_vk_photo_batch(chat_id, photo_batch)
+
+        if att_type == 'video':
             owner_id, video_id = obj.get('owner_id'), obj.get('id')
             link = f"https://vk.com/video{owner_id}_{video_id}"
             if obj.get('access_key'):
@@ -885,10 +933,6 @@ class BridgeBot:
                             chat_id, types.BufferedInputFile(data, filename='sticker.webp'))
                         return
                     await self._send_telegram_text(chat_id, f"💬 Стикер: {url}")
-
-        elif att_type == 'wall':
-            await self._forward_vk_wall_post_to_tg(
-                obj, chat_id, include_empty=True)
 
         elif att_type == 'link':
             await self._send_telegram_text(
