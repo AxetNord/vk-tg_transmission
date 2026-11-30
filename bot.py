@@ -38,7 +38,33 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE_TG = 50 * 1024 * 1024  # лимит Bot API на скачивание/загрузку
+MAX_MESSAGE_LENGTH_TG = 4096
 PAIR_TOKEN_TTL_SECONDS = 30 * 60
+
+
+def _split_telegram_text(text: str) -> list:
+    """Разбить текст на части, не превышающие лимит Telegram в UTF-16 единицах."""
+    chunks = []
+    while text:
+        units = 0
+        end = 0
+        for end, char in enumerate(text, start=1):
+            char_units = 2 if ord(char) > 0xFFFF else 1
+            if units + char_units > MAX_MESSAGE_LENGTH_TG:
+                end -= 1
+                break
+            units += char_units
+        else:
+            end = len(text)
+
+        if end < len(text):
+            boundary = max(text.rfind('\n', 0, end), text.rfind(' ', 0, end))
+            if boundary > 0:
+                end = boundary + 1
+
+        chunks.append(text[:end])
+        text = text[end:]
+    return chunks
 
 
 class BridgeBot:
@@ -664,7 +690,8 @@ class BridgeBot:
         chat_id = payload['tg_chat']
         text = payload.get('text', '')
         if text:
-            await self.tg_bot.send_message(chat_id, text)
+            for part in _split_telegram_text(text):
+                await self.tg_bot.send_message(chat_id, part)
         for attachment in payload.get('attachments', []):
             await self._forward_vk_attachment_to_tg(attachment, chat_id)
 

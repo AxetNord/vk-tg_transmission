@@ -11,6 +11,7 @@
 - ✅ Пересылка аудио и голосовых сообщений
 - ✅ Пересылка стикеров (как изображения)
 - ✅ Пересылка ссылок
+- ✅ Длинные сообщения VK → Telegram автоматически делятся на части; изображения и другие вложения отправляются отдельными сообщениями
 - ✅ Уведомление о редактировании сообщений
 - ✅ Отображение имени отправителя
 - ✅ Поддержка нескольких пар чатов одновременно
@@ -184,8 +185,15 @@ docker run -d \
 #### Локально (без Docker)
 
 ```bash
+# Требуется Python 3.12
+python3.12 -m venv .venv
+source .venv/bin/activate
+
 # Установка зависимостей
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+
+# Запуск тестов
+python -m unittest discover -s tests -v
 
 # Запуск
 export TELEGRAM_BOT_TOKEN="your_token"

@@ -12,6 +12,36 @@ from bot import BridgeBot
 
 
 class VkEventHandlingTests(unittest.TestCase):
+    def test_splits_long_vk_text_and_sends_attachments_separately(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        calls = []
+        bot.tg_bot = SimpleNamespace(
+            send_message=AsyncMock(side_effect=lambda chat_id, text: calls.append(
+                ('text', chat_id, text))),
+        )
+        bot._forward_vk_attachment_to_tg = AsyncMock(
+            side_effect=lambda attachment, chat_id: calls.append(
+                ('attachment', chat_id, attachment)))
+        text = '👤 Test User\n' + ('слово ' * 1200)
+        attachment = {'type': 'photo', 'photo': {'id': 1}}
+
+        asyncio.run(bot._deliver_vk_to_tg({
+            'payload': {
+                'tg_chat': -100123,
+                'text': text,
+                'attachments': [attachment],
+            },
+        }))
+
+        text_calls = [call for call in calls if call[0] == 'text']
+        self.assertGreater(len(text_calls), 1)
+        self.assertEqual(''.join(call[2] for call in text_calls), text)
+        self.assertTrue(all(
+            len(call[2].encode('utf-16-le')) // 2 <= 4096
+            for call in text_calls
+        ))
+        self.assertEqual(calls[-1], ('attachment', -100123, attachment))
+
     def test_uploads_photos_and_documents_with_vk_api_parameters(self):
         bot = BridgeBot.__new__(BridgeBot)
         bot.vk_upload = SimpleNamespace(
