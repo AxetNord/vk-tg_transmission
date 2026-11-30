@@ -12,6 +12,56 @@ from bot import BridgeBot
 
 
 class VkEventHandlingTests(unittest.TestCase):
+    def test_splits_wall_post_text_and_forwards_nested_photos_separately(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.tg_bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            send_photo=AsyncMock(),
+        )
+        bot._http_get = AsyncMock(side_effect=[b'photo data', b'repost photo data'])
+        post_text = 'A' * 5000
+        repost_text = 'B' * 5000
+
+        def photo(url):
+            return {
+                'type': 'photo',
+                'photo': {'sizes': [{
+                    'url': url,
+                    'width': 100,
+                    'height': 100,
+                }]},
+            }
+
+        wall_attachment = {
+            'type': 'wall',
+            'wall': {
+                'text': post_text,
+                'attachments': [photo('https://vk.example/post.jpg')],
+                'copy_history': [{
+                    'text': repost_text,
+                    'attachments': [photo('https://vk.example/repost.jpg')],
+                }],
+            },
+        }
+
+        asyncio.run(bot._deliver_vk_to_tg({
+            'payload': {
+                'tg_chat': -100123,
+                'text': '👤 Сообщество',
+                'attachments': [wall_attachment],
+            },
+        }))
+
+        sent_text = [call.args[1] for call in bot.tg_bot.send_message.await_args_list]
+        self.assertTrue(all(
+            len(text.encode('utf-16-le')) // 2 <= 4096
+            for text in sent_text
+        ))
+        combined_text = ''.join(sent_text)
+        self.assertIn(post_text, combined_text)
+        self.assertIn(repost_text, combined_text)
+        self.assertEqual(bot.tg_bot.send_photo.await_count, 2)
+
     def test_splits_long_vk_text_and_sends_attachments_separately(self):
         bot = BridgeBot.__new__(BridgeBot)
         calls = []

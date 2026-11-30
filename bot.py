@@ -690,10 +690,33 @@ class BridgeBot:
         chat_id = payload['tg_chat']
         text = payload.get('text', '')
         if text:
-            for part in _split_telegram_text(text):
-                await self.tg_bot.send_message(chat_id, part)
+            await self._send_telegram_text(chat_id, text)
         for attachment in payload.get('attachments', []):
             await self._forward_vk_attachment_to_tg(attachment, chat_id)
+
+    async def _send_telegram_text(self, chat_id: int, text: str):
+        for part in _split_telegram_text(text):
+            await self.tg_bot.send_message(chat_id, part)
+
+    async def _forward_vk_wall_post_to_tg(
+            self, wall: dict, chat_id: int, include_empty: bool = False):
+        wall_text = wall.get('text', '')
+        nested_attachments = wall.get('attachments', [])
+        copy_history = wall.get('copy_history', [])
+
+        if wall_text:
+            await self._send_telegram_text(
+                chat_id, f"📝 Запись со стены:\n{wall_text}")
+        elif include_empty:
+            await self._send_telegram_text(chat_id, "📝 Запись со стены")
+
+        for nested_attachment in nested_attachments:
+            if isinstance(nested_attachment, dict):
+                await self._forward_vk_attachment_to_tg(nested_attachment, chat_id)
+
+        for copied_post in copy_history:
+            if isinstance(copied_post, dict):
+                await self._forward_vk_wall_post_to_tg(copied_post, chat_id)
 
     async def _forward_vk_attachment_to_tg(self, attachment: dict, chat_id: int):
         att_type = attachment.get('type')
@@ -710,14 +733,15 @@ class BridgeBot:
                         await self.tg_bot.send_photo(
                             chat_id, types.BufferedInputFile(data, filename='photo.jpg'))
                         return
-                    await self.tg_bot.send_message(chat_id, f"🖼 Фото: {url}")
+                    await self._send_telegram_text(chat_id, f"🖼 Фото: {url}")
 
         elif att_type == 'video':
             owner_id, video_id = obj.get('owner_id'), obj.get('id')
             link = f"https://vk.com/video{owner_id}_{video_id}"
             if obj.get('access_key'):
                 link += f"?access_key={obj['access_key']}"
-            await self.tg_bot.send_message(chat_id, f"🎬 {obj.get('title', 'Видео')}\n{link}")
+            await self._send_telegram_text(
+                chat_id, f"🎬 {obj.get('title', 'Видео')}\n{link}")
 
         elif att_type == 'doc':
             url, title = obj.get('url'), obj.get('title', 'Документ')
@@ -727,7 +751,7 @@ class BridgeBot:
                     await self.tg_bot.send_document(
                         chat_id, types.BufferedInputFile(data, filename=title))
                     return
-                await self.tg_bot.send_message(chat_id, f"📎 {title}\n{url}")
+                await self._send_telegram_text(chat_id, f"📎 {title}\n{url}")
 
         elif att_type == 'audio':
             url = obj.get('url')
@@ -739,9 +763,10 @@ class BridgeBot:
                         chat_id, types.BufferedInputFile(data, filename=f"{artist}-{title}.mp3"),
                         title=title, performer=artist)
                     return
-                await self.tg_bot.send_message(chat_id, f"🎵 {artist} - {title}\n{url}")
+                await self._send_telegram_text(
+                    chat_id, f"🎵 {artist} - {title}\n{url}")
             else:
-                await self.tg_bot.send_message(chat_id, f"🎵 {artist} - {title}")
+                await self._send_telegram_text(chat_id, f"🎵 {artist} - {title}")
 
         elif att_type == 'sticker':
             images = obj.get('images', [])
@@ -754,15 +779,14 @@ class BridgeBot:
                         await self.tg_bot.send_sticker(
                             chat_id, types.BufferedInputFile(data, filename='sticker.webp'))
                         return
-                    await self.tg_bot.send_message(chat_id, f"💬 Стикер: {url}")
+                    await self._send_telegram_text(chat_id, f"💬 Стикер: {url}")
 
         elif att_type == 'wall':
-            wall_text = obj.get('text', '')
-            await self.tg_bot.send_message(
-                chat_id, f"📝 Запись со стены:\n{wall_text}" if wall_text else "📝 Запись со стены")
+            await self._forward_vk_wall_post_to_tg(
+                obj, chat_id, include_empty=True)
 
         elif att_type == 'link':
-            await self.tg_bot.send_message(
+            await self._send_telegram_text(
                 chat_id, f"🔗 {obj.get('title', 'Ссылка')}\n{obj.get('url', '')}")
 
     async def _http_get(self, url: str) -> Optional[bytes]:
