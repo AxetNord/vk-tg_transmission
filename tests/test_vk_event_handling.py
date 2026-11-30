@@ -12,6 +12,133 @@ from bot import BridgeBot
 
 
 class VkEventHandlingTests(unittest.TestCase):
+    def test_splits_wall_post_text_and_groups_nested_photos(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.tg_bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            send_photo=AsyncMock(),
+            send_media_group=AsyncMock(),
+        )
+        bot._http_get = AsyncMock(side_effect=[
+            b'photo data', b'second photo data',
+            b'repost photo data', b'second repost photo data',
+        ])
+        post_text = 'A' * 5000
+        repost_text = 'B' * 5000
+
+        def photo(url):
+            return {
+                'type': 'photo',
+                'photo': {'sizes': [{
+                    'url': url,
+                    'width': 100,
+                    'height': 100,
+                }]},
+            }
+
+        wall_attachment = {
+            'type': 'wall',
+            'wall': {
+                'text': post_text,
+                'attachments': [
+                    photo('https://vk.example/post.jpg'),
+                    photo('https://vk.example/post-2.jpg'),
+                ],
+                'copy_history': [{
+                    'text': repost_text,
+                    'attachments': [
+                        photo('https://vk.example/repost.jpg'),
+                        photo('https://vk.example/repost-2.jpg'),
+                    ],
+                }],
+            },
+        }
+
+        asyncio.run(bot._deliver_vk_to_tg({
+            'payload': {
+                'tg_chat': -100123,
+                'text': '👤 Сообщество',
+                'attachments': [wall_attachment],
+            },
+        }))
+
+        sent_text = [call.args[1] for call in bot.tg_bot.send_message.await_args_list]
+        self.assertTrue(all(
+            len(text.encode('utf-16-le')) // 2 <= 4096
+            for text in sent_text
+        ))
+        combined_text = ''.join(sent_text)
+        self.assertIn(post_text, combined_text)
+        self.assertIn(repost_text, combined_text)
+        self.assertEqual(bot.tg_bot.send_photo.await_count, 0)
+        media_groups = [
+            call.kwargs['media']
+            for call in bot.tg_bot.send_media_group.await_args_list
+        ]
+        self.assertEqual([len(group) for group in media_groups], [4])
+
+    def test_groups_vk_photos_in_albums_of_at_most_ten(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.tg_bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            send_photo=AsyncMock(),
+            send_media_group=AsyncMock(),
+        )
+        bot._http_get = AsyncMock(side_effect=[b'photo data'] * 11)
+        attachments = [{
+            'type': 'photo',
+            'photo': {'sizes': [{
+                'url': f'https://vk.example/photo-{index}.jpg',
+                'width': 100,
+                'height': 100,
+            }]},
+        } for index in range(11)]
+
+        asyncio.run(bot._deliver_vk_to_tg({
+            'payload': {
+                'tg_chat': -100123,
+                'text': '',
+                'attachments': attachments,
+            },
+        }))
+
+        media_groups = [
+            call.kwargs['media']
+            for call in bot.tg_bot.send_media_group.await_args_list
+        ]
+        self.assertEqual([len(group) for group in media_groups], [10])
+        bot.tg_bot.send_photo.assert_awaited_once()
+
+    def test_splits_long_vk_text_and_sends_attachments_separately(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        calls = []
+        bot.tg_bot = SimpleNamespace(
+            send_message=AsyncMock(side_effect=lambda chat_id, text: calls.append(
+                ('text', chat_id, text))),
+        )
+        bot._forward_vk_attachment_to_tg = AsyncMock(
+            side_effect=lambda attachment, chat_id, photo_batch: calls.append(
+                ('attachment', chat_id, attachment)))
+        text = '👤 Test User\n' + ('слово ' * 1200)
+        attachment = {'type': 'photo', 'photo': {'id': 1}}
+
+        asyncio.run(bot._deliver_vk_to_tg({
+            'payload': {
+                'tg_chat': -100123,
+                'text': text,
+                'attachments': [attachment],
+            },
+        }))
+
+        text_calls = [call for call in calls if call[0] == 'text']
+        self.assertGreater(len(text_calls), 1)
+        self.assertEqual(''.join(call[2] for call in text_calls), text)
+        self.assertTrue(all(
+            len(call[2].encode('utf-16-le')) // 2 <= 4096
+            for call in text_calls
+        ))
+        self.assertEqual(calls[-1], ('attachment', -100123, attachment))
+
     def test_uploads_photos_and_documents_with_vk_api_parameters(self):
         bot = BridgeBot.__new__(BridgeBot)
         bot.vk_upload = SimpleNamespace(
@@ -53,6 +180,40 @@ class VkEventHandlingTests(unittest.TestCase):
             2000000001,
             'files',
             ['photo7_8', 'doc9_10'],
+        )
+
+    def test_uploads_video_as_document_with_community_vk_uploader(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.vk_upload = SimpleNamespace(document_message=Mock(return_value={
+            'doc': {'owner_id': 7, 'id': 8},
+        }))
+        bot._send_vk_raw = Mock()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = os.path.join(temp_dir, 'video.mp4')
+            with open(video_path, 'wb') as video_file:
+                video_file.write(b'video data')
+
+            asyncio.run(bot._deliver_tg_to_vk({
+                'payload': {
+                    'vk_peer': 2000000001,
+                    'text': 'video',
+                    'attachments': [{
+                        'kind': 'video',
+                        'path': video_path,
+                        'filename': 'video.mp4',
+                    }],
+                },
+            }))
+
+        bot.vk_upload.document_message.assert_called_once_with(
+            peer_id=2000000001,
+            doc=video_path,
+            title='video.mp4',
+        )
+        bot._send_vk_raw.assert_called_once_with(
+            2000000001,
+            'video',
+            ['doc7_8'],
         )
 
     def test_pairs_vk_conversation_when_token_arrives_as_longpoll_event(self):

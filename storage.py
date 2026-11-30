@@ -209,6 +209,19 @@ class QueueStore:
     def get(self, msg_id: str) -> Optional[dict]:
         return self.items.get(msg_id)
 
+    async def remove(self, msg_id: str) -> Optional[dict]:
+        """Удалить запись очереди и вернуть её для очистки вложений."""
+        async with self._lock:
+            item = self.items.pop(msg_id, None)
+            if item is None:
+                return None
+            try:
+                await asyncio.to_thread(self._save_sync)
+            except Exception:
+                self.items[msg_id] = item
+                raise
+        return item
+
     async def mark_done(self, msg_id: str):
         async with self._lock:
             if msg_id in self.items:

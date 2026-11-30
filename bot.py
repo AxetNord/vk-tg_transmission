@@ -15,7 +15,6 @@ import asyncio
 import io
 import logging
 import os
-import tempfile
 import time
 from typing import Optional, Set
 
@@ -39,7 +38,33 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE_TG = 50 * 1024 * 1024  # лимит Bot API на скачивание/загрузку
+MAX_MESSAGE_LENGTH_TG = 4096
 PAIR_TOKEN_TTL_SECONDS = 30 * 60
+
+
+def _split_telegram_text(text: str) -> list:
+    """Разбить текст на части, не превышающие лимит Telegram в UTF-16 единицах."""
+    chunks = []
+    while text:
+        units = 0
+        end = 0
+        for end, char in enumerate(text, start=1):
+            char_units = 2 if ord(char) > 0xFFFF else 1
+            if units + char_units > MAX_MESSAGE_LENGTH_TG:
+                end -= 1
+                break
+            units += char_units
+        else:
+            end = len(text)
+
+        if end < len(text):
+            boundary = max(text.rfind('\n', 0, end), text.rfind(' ', 0, end))
+            if boundary > 0:
+                end = boundary + 1
+
+        chunks.append(text[:end])
+        text = text[end:]
+    return chunks
 
 
 class BridgeBot:
@@ -126,6 +151,8 @@ class BridgeBot:
         dp.message.register(self.cmd_legacy_addpair, Command('addpair-force'))
         dp.message.register(self.cmd_delpair, Command('delpair'))
         dp.message.register(self.cmd_status, Command('status'))
+        dp.message.register(self.cmd_queue, Command('queue'))
+        dp.message.register(self.cmd_delqueue, Command('delqueue'))
         dp.message.register(self.cmd_retry, Command('retry'))
         # Пересылка: любые сообщения в привязанных чатах
         dp.message.register(self.handle_telegram_message,
@@ -149,6 +176,8 @@ class BridgeBot:
                 "/pair — создать одноразовый токен для привязки текущего Telegram-чата к беседе VK",
                 "/delpair <tg_chat_id | vk_chat_id> — отвязать пару",
                 "/status — состояние бота и очередь доставки",
+                "/queue [страница] — просмотреть очередь доставки",
+                "/delqueue <id> — удалить сообщение из очереди",
                 "/retry — немедленно повторить все недоставленные сообщения",
             ]
         else:
@@ -215,6 +244,87 @@ class BridgeBot:
             age = int(time.time() - st['oldest'])
             lines.append(f"Старейшее в очереди: {age} сек.")
         await message.answer("\n".join(lines))
+
+    async def cmd_queue(self, message: types.Message, command: CommandObject):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        args = (command.args or '').split()
+        if len(args) > 1 or (args and not args[0].isdigit()):
+            await message.answer("Формат: /queue [номер страницы]")
+            return
+        page = int(args[0]) if args else 1
+        await message.answer(self._format_queue_page(page))
+
+    async def cmd_delqueue(self, message: types.Message, command: CommandObject):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        args = (command.args or '').split()
+        if len(args) != 1 or not self._is_valid_queue_id(args[0]):
+            await message.answer("Формат: /delqueue <id сообщения>")
+            return
+        removed = await self._delete_queue_item(args[0])
+        if removed:
+            await message.answer(f"🗑 Сообщение {args[0]} удалено из очереди.")
+        else:
+            await message.answer(f"❌ Сообщение {args[0]} не найдено в очереди.")
+
+    def _format_queue_page(self, page: int) -> str:
+        items = self.queue.all_items()
+        if not items:
+            return "📭 Очередь доставки пуста."
+
+        page_size = 10
+        page_count = (len(items) + page_size - 1) // page_size
+        if page < 1 or page > page_count:
+            return f"Такой страницы нет. Всего страниц: {page_count}."
+
+        directions = {'tg_to_vk': 'TG → VK', 'vk_to_tg': 'VK → TG'}
+        start = (page - 1) * page_size
+        lines = [
+            f"📬 Очередь доставки: {len(items)}; страница {page}/{page_count}",
+        ]
+        for index, item in enumerate(items[start:start + page_size], start + 1):
+            payload = item.get('payload') or {}
+            text = ' '.join((payload.get('text') or '').split())
+            if not text:
+                text = "только вложения" if payload.get('attachments') else "без текста"
+            if len(text) > 80:
+                text = text[:79] + "…"
+
+            pair_name = item.get('pair_name') or "без названия"
+            if len(pair_name) > 40:
+                pair_name = pair_name[:39] + "…"
+            lines.append(
+                f"{index}. ID {item['id']} | "
+                f"{directions.get(item.get('direction'), item.get('direction', '?'))} | "
+                f"попыток: {item.get('attempts', 0)}"
+            )
+            lines.append(f"   Пара: {pair_name}; {text}")
+            error = ' '.join((item.get('last_error') or '').split())
+            if error:
+                lines.append(f"   Ошибка: {error[:100]}")
+
+        if page < page_count:
+            lines.append(f"Следующая страница: /queue {page + 1}")
+        if page > 1:
+            lines.append(f"Предыдущая страница: /queue {page - 1}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _is_valid_queue_id(message_id: str) -> bool:
+        return (
+            len(message_id) == 12
+            and all(char in '0123456789abcdefABCDEF' for char in message_id)
+        )
+
+    async def _delete_queue_item(self, message_id: str) -> bool:
+        item = await self.queue.remove(message_id.lower())
+        if item is None:
+            return False
+        self._cleanup_payload_files(item)
+        return True
 
     async def cmd_retry(self, message: types.Message):
         if not self._is_admin(message.from_user.id):
@@ -526,7 +636,9 @@ class BridgeBot:
 
         command_parts = text.split(maxsplit=1)
         command = command_parts[0].split('@', 1)[0].lower()
-        if command not in {'/help', '/pairs', '/delpair', '/status', '/retry'}:
+        if command not in {
+                '/help', '/pairs', '/delpair', '/status', '/queue',
+                '/delqueue', '/retry'}:
             return False
 
         sender_id = getattr(event, 'from_id', None) or raw.get('from_id')
@@ -539,7 +651,10 @@ class BridgeBot:
         elif command == '/help':
             response = ("Команды управления:\n/pairs — список пар\n"
                         "/delpair <TG chat ID или VK peer_id> — удалить пару\n"
-                        "/status — состояние бота\n/retry — повторить доставку")
+                        "/status — состояние бота\n"
+                        "/queue [страница] — просмотреть очередь доставки\n"
+                        "/delqueue <id> — удалить сообщение из очереди\n"
+                        "/retry — повторить доставку")
         elif command == '/pairs':
             response = self._format_pairs()
         elif command == '/delpair':
@@ -561,7 +676,22 @@ class BridgeBot:
                         f"Очередь доставки: {status['pending']}")
             if status.get('oldest'):
                 response += f"\nСтарейшее в очереди: {int(time.time() - status['oldest'])} сек."
-        else:
+        elif command == '/queue':
+            args = command_parts[1].split() if len(command_parts) > 1 else []
+            if len(args) > 1 or (args and not args[0].isdigit()):
+                response = "Формат: /queue [номер страницы]"
+            else:
+                page = int(args[0]) if args else 1
+                response = self._format_queue_page(page)
+        elif command == '/delqueue':
+            args = command_parts[1].split() if len(command_parts) > 1 else []
+            if len(args) != 1 or not self._is_valid_queue_id(args[0]):
+                response = "Формат: /delqueue <id сообщения>"
+            elif await self._delete_queue_item(args[0]):
+                response = f"🗑 Сообщение {args[0]} удалено из очереди."
+            else:
+                response = f"⚠️ Сообщение {args[0]} не найдено в очереди."
+        elif command == '/retry':
             count = 0
             for message_id in list(self.queue.items.keys()):
                 await self.queue.set_next_try(message_id, 0)
@@ -625,8 +755,6 @@ class BridgeBot:
             path = att.get('path')
             if not path or not os.path.exists(path):
                 raise RuntimeError(f"Файл потерян: {path} (нужно повторно скачать из TG)")
-            with open(path, 'rb') as f:
-                data = f.read()
             if att['kind'] == 'photo':
                 resp = await asyncio.to_thread(
                     self.vk_upload.photo_messages,
@@ -642,21 +770,13 @@ class BridgeBot:
                     d = resp['doc']
                     attachments.append(f"doc{d['owner_id']}_{d['id']}")
             elif att['kind'] == 'video':
-                suffix = os.path.splitext(att.get('filename', '.mp4'))[1] or '.mp4'
-                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                    tmp.write(data)
-                    tmp_path = tmp.name
-                try:
-                    resp = await asyncio.to_thread(
-                        self.vk_upload.video, video_file=tmp_path,
-                        name=att.get('filename', 'video'), description='')
-                    if resp and 'owner_id' in resp and 'video_id' in resp:
-                        attachments.append(f"video{resp['owner_id']}_{resp['video_id']}")
-                finally:
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
+                resp = await asyncio.to_thread(
+                    self.vk_upload.document_message,
+                    peer_id=peer, doc=path,
+                    title=att.get('filename', 'video'))
+                if resp and 'doc' in resp:
+                    d = resp['doc']
+                    attachments.append(f"doc{d['owner_id']}_{d['id']}")
         text = payload.get('text', '')
         if not text and not attachments:
             return
@@ -675,33 +795,106 @@ class BridgeBot:
         chat_id = payload['tg_chat']
         text = payload.get('text', '')
         if text:
-            await self.tg_bot.send_message(chat_id, text)
-        for attachment in payload.get('attachments', []):
-            await self._forward_vk_attachment_to_tg(attachment, chat_id)
+            await self._send_telegram_text(chat_id, text)
+        await self._forward_vk_attachments_to_tg(
+            payload.get('attachments', []), chat_id)
 
-    async def _forward_vk_attachment_to_tg(self, attachment: dict, chat_id: int):
+    async def _send_telegram_text(self, chat_id: int, text: str):
+        for part in _split_telegram_text(text):
+            await self.tg_bot.send_message(chat_id, part)
+
+    async def _forward_vk_attachments_to_tg(
+            self, attachments: list, chat_id: int, photo_batch: list = None):
+        owns_photo_batch = photo_batch is None
+        if owns_photo_batch:
+            photo_batch = []
+        for attachment in attachments or []:
+            if isinstance(attachment, dict):
+                await self._forward_vk_attachment_to_tg(
+                    attachment, chat_id, photo_batch)
+        if owns_photo_batch:
+            await self._flush_vk_photo_batch(chat_id, photo_batch)
+
+    async def _flush_vk_photo_batch(self, chat_id: int, photo_batch: list):
+        if not photo_batch:
+            return
+        if len(photo_batch) == 1:
+            await self.tg_bot.send_photo(chat_id, photo_batch[0])
+        else:
+            await self.tg_bot.send_media_group(
+                chat_id,
+                media=[
+                    types.InputMediaPhoto(media=photo)
+                    for photo in photo_batch
+                ],
+            )
+        photo_batch.clear()
+
+    async def _forward_vk_wall_post_to_tg(
+            self, wall: dict, chat_id: int, photo_batch: list,
+            include_empty: bool = False):
+        wall_text = wall.get('text', '')
+        nested_attachments = wall.get('attachments', [])
+        copy_history = wall.get('copy_history', [])
+
+        if wall_text:
+            await self._send_telegram_text(
+                chat_id, f"📝 Запись со стены:\n{wall_text}")
+        elif include_empty:
+            await self._send_telegram_text(chat_id, "📝 Запись со стены")
+
+        await self._forward_vk_attachments_to_tg(
+            nested_attachments, chat_id, photo_batch)
+
+        for copied_post in copy_history:
+            if isinstance(copied_post, dict):
+                await self._forward_vk_wall_post_to_tg(
+                    copied_post, chat_id, photo_batch)
+
+    async def _forward_vk_attachment_to_tg(
+            self, attachment: dict, chat_id: int, photo_batch: list = None):
+        owns_photo_batch = photo_batch is None
+        if owns_photo_batch:
+            photo_batch = []
         att_type = attachment.get('type')
         obj = attachment.get(att_type) or {}
 
         if att_type == 'photo':
             sizes = obj.get('sizes', [])
+            url = None
             if sizes:
                 best = max(sizes, key=lambda s: s.get('width', 0) * s.get('height', 0))
                 url = best.get('url')
-                if url:
-                    data = await self._http_get(url)
-                    if data:
-                        await self.tg_bot.send_photo(
-                            chat_id, types.BufferedInputFile(data, filename='photo.jpg'))
-                        return
-                    await self.tg_bot.send_message(chat_id, f"🖼 Фото: {url}")
+            if url:
+                data = await self._http_get(url)
+                if data:
+                    photo_batch.append(
+                        types.BufferedInputFile(data, filename='photo.jpg'))
+                    if len(photo_batch) == 10:
+                        await self._flush_vk_photo_batch(chat_id, photo_batch)
+                else:
+                    await self._flush_vk_photo_batch(chat_id, photo_batch)
+                    await self._send_telegram_text(chat_id, f"🖼 Фото: {url}")
+            if owns_photo_batch:
+                await self._flush_vk_photo_batch(chat_id, photo_batch)
+            return
 
-        elif att_type == 'video':
+        if att_type == 'wall':
+            await self._forward_vk_wall_post_to_tg(
+                obj, chat_id, photo_batch, include_empty=True)
+            if owns_photo_batch:
+                await self._flush_vk_photo_batch(chat_id, photo_batch)
+            return
+
+        await self._flush_vk_photo_batch(chat_id, photo_batch)
+
+        if att_type == 'video':
             owner_id, video_id = obj.get('owner_id'), obj.get('id')
             link = f"https://vk.com/video{owner_id}_{video_id}"
             if obj.get('access_key'):
                 link += f"?access_key={obj['access_key']}"
-            await self.tg_bot.send_message(chat_id, f"🎬 {obj.get('title', 'Видео')}\n{link}")
+            await self._send_telegram_text(
+                chat_id, f"🎬 {obj.get('title', 'Видео')}\n{link}")
 
         elif att_type == 'doc':
             url, title = obj.get('url'), obj.get('title', 'Документ')
@@ -711,7 +904,7 @@ class BridgeBot:
                     await self.tg_bot.send_document(
                         chat_id, types.BufferedInputFile(data, filename=title))
                     return
-                await self.tg_bot.send_message(chat_id, f"📎 {title}\n{url}")
+                await self._send_telegram_text(chat_id, f"📎 {title}\n{url}")
 
         elif att_type == 'audio':
             url = obj.get('url')
@@ -723,9 +916,10 @@ class BridgeBot:
                         chat_id, types.BufferedInputFile(data, filename=f"{artist}-{title}.mp3"),
                         title=title, performer=artist)
                     return
-                await self.tg_bot.send_message(chat_id, f"🎵 {artist} - {title}\n{url}")
+                await self._send_telegram_text(
+                    chat_id, f"🎵 {artist} - {title}\n{url}")
             else:
-                await self.tg_bot.send_message(chat_id, f"🎵 {artist} - {title}")
+                await self._send_telegram_text(chat_id, f"🎵 {artist} - {title}")
 
         elif att_type == 'sticker':
             images = obj.get('images', [])
@@ -738,15 +932,10 @@ class BridgeBot:
                         await self.tg_bot.send_sticker(
                             chat_id, types.BufferedInputFile(data, filename='sticker.webp'))
                         return
-                    await self.tg_bot.send_message(chat_id, f"💬 Стикер: {url}")
-
-        elif att_type == 'wall':
-            wall_text = obj.get('text', '')
-            await self.tg_bot.send_message(
-                chat_id, f"📝 Запись со стены:\n{wall_text}" if wall_text else "📝 Запись со стены")
+                    await self._send_telegram_text(chat_id, f"💬 Стикер: {url}")
 
         elif att_type == 'link':
-            await self.tg_bot.send_message(
+            await self._send_telegram_text(
                 chat_id, f"🔗 {obj.get('title', 'Ссылка')}\n{obj.get('url', '')}")
 
     async def _http_get(self, url: str) -> Optional[bytes]:
