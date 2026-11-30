@@ -151,6 +151,8 @@ class BridgeBot:
         dp.message.register(self.cmd_legacy_addpair, Command('addpair-force'))
         dp.message.register(self.cmd_delpair, Command('delpair'))
         dp.message.register(self.cmd_status, Command('status'))
+        dp.message.register(self.cmd_queue, Command('queue'))
+        dp.message.register(self.cmd_delqueue, Command('delqueue'))
         dp.message.register(self.cmd_retry, Command('retry'))
         # Пересылка: любые сообщения в привязанных чатах
         dp.message.register(self.handle_telegram_message,
@@ -174,6 +176,8 @@ class BridgeBot:
                 "/pair — создать одноразовый токен для привязки текущего Telegram-чата к беседе VK",
                 "/delpair <tg_chat_id | vk_chat_id> — отвязать пару",
                 "/status — состояние бота и очередь доставки",
+                "/queue [страница] — просмотреть очередь доставки",
+                "/delqueue <id> — удалить сообщение из очереди",
                 "/retry — немедленно повторить все недоставленные сообщения",
             ]
         else:
@@ -240,6 +244,87 @@ class BridgeBot:
             age = int(time.time() - st['oldest'])
             lines.append(f"Старейшее в очереди: {age} сек.")
         await message.answer("\n".join(lines))
+
+    async def cmd_queue(self, message: types.Message, command: CommandObject):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        args = (command.args or '').split()
+        if len(args) > 1 or (args and not args[0].isdigit()):
+            await message.answer("Формат: /queue [номер страницы]")
+            return
+        page = int(args[0]) if args else 1
+        await message.answer(self._format_queue_page(page))
+
+    async def cmd_delqueue(self, message: types.Message, command: CommandObject):
+        if not self._is_admin(message.from_user.id):
+            await message.answer("⛔ Только для администраторов.")
+            return
+        args = (command.args or '').split()
+        if len(args) != 1 or not self._is_valid_queue_id(args[0]):
+            await message.answer("Формат: /delqueue <id сообщения>")
+            return
+        removed = await self._delete_queue_item(args[0])
+        if removed:
+            await message.answer(f"🗑 Сообщение {args[0]} удалено из очереди.")
+        else:
+            await message.answer(f"❌ Сообщение {args[0]} не найдено в очереди.")
+
+    def _format_queue_page(self, page: int) -> str:
+        items = self.queue.all_items()
+        if not items:
+            return "📭 Очередь доставки пуста."
+
+        page_size = 10
+        page_count = (len(items) + page_size - 1) // page_size
+        if page < 1 or page > page_count:
+            return f"Такой страницы нет. Всего страниц: {page_count}."
+
+        directions = {'tg_to_vk': 'TG → VK', 'vk_to_tg': 'VK → TG'}
+        start = (page - 1) * page_size
+        lines = [
+            f"📬 Очередь доставки: {len(items)}; страница {page}/{page_count}",
+        ]
+        for index, item in enumerate(items[start:start + page_size], start + 1):
+            payload = item.get('payload') or {}
+            text = ' '.join((payload.get('text') or '').split())
+            if not text:
+                text = "только вложения" if payload.get('attachments') else "без текста"
+            if len(text) > 80:
+                text = text[:79] + "…"
+
+            pair_name = item.get('pair_name') or "без названия"
+            if len(pair_name) > 40:
+                pair_name = pair_name[:39] + "…"
+            lines.append(
+                f"{index}. ID {item['id']} | "
+                f"{directions.get(item.get('direction'), item.get('direction', '?'))} | "
+                f"попыток: {item.get('attempts', 0)}"
+            )
+            lines.append(f"   Пара: {pair_name}; {text}")
+            error = ' '.join((item.get('last_error') or '').split())
+            if error:
+                lines.append(f"   Ошибка: {error[:100]}")
+
+        if page < page_count:
+            lines.append(f"Следующая страница: /queue {page + 1}")
+        if page > 1:
+            lines.append(f"Предыдущая страница: /queue {page - 1}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _is_valid_queue_id(message_id: str) -> bool:
+        return (
+            len(message_id) == 12
+            and all(char in '0123456789abcdefABCDEF' for char in message_id)
+        )
+
+    async def _delete_queue_item(self, message_id: str) -> bool:
+        item = await self.queue.remove(message_id.lower())
+        if item is None:
+            return False
+        self._cleanup_payload_files(item)
+        return True
 
     async def cmd_retry(self, message: types.Message):
         if not self._is_admin(message.from_user.id):
@@ -551,7 +636,9 @@ class BridgeBot:
 
         command_parts = text.split(maxsplit=1)
         command = command_parts[0].split('@', 1)[0].lower()
-        if command not in {'/help', '/pairs', '/delpair', '/status', '/retry'}:
+        if command not in {
+                '/help', '/pairs', '/delpair', '/status', '/queue',
+                '/delqueue', '/retry'}:
             return False
 
         sender_id = getattr(event, 'from_id', None) or raw.get('from_id')
@@ -564,7 +651,10 @@ class BridgeBot:
         elif command == '/help':
             response = ("Команды управления:\n/pairs — список пар\n"
                         "/delpair <TG chat ID или VK peer_id> — удалить пару\n"
-                        "/status — состояние бота\n/retry — повторить доставку")
+                        "/status — состояние бота\n"
+                        "/queue [страница] — просмотреть очередь доставки\n"
+                        "/delqueue <id> — удалить сообщение из очереди\n"
+                        "/retry — повторить доставку")
         elif command == '/pairs':
             response = self._format_pairs()
         elif command == '/delpair':
@@ -586,7 +676,22 @@ class BridgeBot:
                         f"Очередь доставки: {status['pending']}")
             if status.get('oldest'):
                 response += f"\nСтарейшее в очереди: {int(time.time() - status['oldest'])} сек."
-        else:
+        elif command == '/queue':
+            args = command_parts[1].split() if len(command_parts) > 1 else []
+            if len(args) > 1 or (args and not args[0].isdigit()):
+                response = "Формат: /queue [номер страницы]"
+            else:
+                page = int(args[0]) if args else 1
+                response = self._format_queue_page(page)
+        elif command == '/delqueue':
+            args = command_parts[1].split() if len(command_parts) > 1 else []
+            if len(args) != 1 or not self._is_valid_queue_id(args[0]):
+                response = "Формат: /delqueue <id сообщения>"
+            elif await self._delete_queue_item(args[0]):
+                response = f"🗑 Сообщение {args[0]} удалено из очереди."
+            else:
+                response = f"⚠️ Сообщение {args[0]} не найдено в очереди."
+        elif command == '/retry':
             count = 0
             for message_id in list(self.queue.items.keys()):
                 await self.queue.set_next_try(message_id, 0)
