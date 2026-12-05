@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from vk_api.bot_longpoll import VkBotMessageEvent
 from vk_api.longpoll import Event
@@ -12,6 +12,62 @@ from bot import BridgeBot
 
 
 class VkEventHandlingTests(unittest.TestCase):
+    def test_queues_telegram_media_group_as_one_vk_message(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.chats = Mock()
+        bot.chats.get_vk_peer.return_value = 2000000001
+        bot.chats.find_by_tg.return_value = {'name': 'Test chat'}
+        bot.queue = SimpleNamespace(add=AsyncMock())
+        bot._seen_tg = set()
+        bot._seen_order = []
+        bot._tg_media_groups = {}
+        bot._tg_media_group_tasks = {}
+        bot._serialize_tg_message = AsyncMock(side_effect=[
+            {
+                'text': '👤 Test User',
+                'attachments': [{'kind': 'photo', 'path': 'first.jpg'}],
+            },
+            {
+                'text': '👤 Test User\ncaption',
+                'attachments': [{'kind': 'photo', 'path': 'second.jpg'}],
+            },
+        ])
+
+        async def submit_album():
+            with patch('bot.TELEGRAM_MEDIA_GROUP_DELAY_SECONDS', 0.01):
+                await bot.handle_telegram_message(SimpleNamespace(
+                    chat=SimpleNamespace(id=-100123),
+                    message_id=1,
+                    media_group_id='album-1',
+                    text=None,
+                    caption=None,
+                    sender_bot=False,
+                ))
+                await bot.handle_telegram_message(SimpleNamespace(
+                    chat=SimpleNamespace(id=-100123),
+                    message_id=2,
+                    media_group_id='album-1',
+                    text=None,
+                    caption='caption',
+                    sender_bot=False,
+                ))
+                await asyncio.sleep(0.03)
+
+        asyncio.run(submit_album())
+
+        bot.queue.add.assert_awaited_once_with(
+            'tg_to_vk',
+            {
+                'text': '👤 Test User\ncaption',
+                'attachments': [
+                    {'kind': 'photo', 'path': 'first.jpg'},
+                    {'kind': 'photo', 'path': 'second.jpg'},
+                ],
+                'vk_peer': 2000000001,
+            },
+            'Test chat',
+        )
+
     def test_splits_wall_post_text_and_groups_nested_photos(self):
         bot = BridgeBot.__new__(BridgeBot)
         bot.tg_bot = SimpleNamespace(
