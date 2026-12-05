@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 MAX_FILE_SIZE_TG = 50 * 1024 * 1024  # лимит Bot API на скачивание/загрузку
 MAX_MESSAGE_LENGTH_TG = 4096
 PAIR_TOKEN_TTL_SECONDS = 30 * 60
+TELEGRAM_MEDIA_GROUP_DELAY_SECONDS = 1
 
 
 def _split_telegram_text(text: str) -> list:
@@ -98,6 +99,8 @@ class BridgeBot:
         self._seen_tg: Set[str] = set()
         self._seen_vk: Set[str] = set()
         self._seen_order = []  # для усечения
+        self._tg_media_groups = {}
+        self._tg_media_group_tasks = {}
 
         self._register_handlers()
 
@@ -353,10 +356,68 @@ class BridgeBot:
             return
 
         pair = self.chats.find_by_tg(tg_chat_id) or {}
-        payload = await self._serialize_tg_message(message)
+        media_group_id = getattr(message, 'media_group_id', None)
+        if media_group_id:
+            group_key = (tg_chat_id, media_group_id)
+            self._tg_media_groups.setdefault(group_key, []).append(message)
+            task = self._tg_media_group_tasks.get(group_key)
+            if task and not task.done():
+                task.cancel()
+            self._tg_media_group_tasks[group_key] = asyncio.create_task(
+                self._queue_telegram_media_group_after_delay(
+                    group_key, vk_peer, pair.get('name', '')))
+            return
+
+        await self._queue_telegram_messages(
+            [message], tg_chat_id, vk_peer, pair.get('name', ''))
+
+    async def _queue_telegram_media_group_after_delay(
+            self, group_key: tuple, vk_peer: int, pair_name: str):
+        try:
+            await asyncio.sleep(TELEGRAM_MEDIA_GROUP_DELAY_SECONDS)
+            if self._tg_media_group_tasks.get(group_key) is not asyncio.current_task():
+                return
+            self._tg_media_group_tasks.pop(group_key, None)
+            messages = self._tg_media_groups.pop(group_key, [])
+            if messages:
+                await self._queue_telegram_messages(
+                    messages, group_key[0], vk_peer, pair_name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Ошибка обработки Telegram media group %s", group_key)
+
+    async def _queue_telegram_messages(
+            self, messages: list, tg_chat_id: int, vk_peer: int, pair_name: str):
+        payloads = [
+            await self._serialize_tg_message(message)
+            for message in sorted(messages, key=lambda msg: msg.message_id)
+        ]
+        if len(payloads) > 1:
+            payloads_by_message = zip(
+                sorted(messages, key=lambda msg: msg.message_id), payloads)
+            caption_payloads = [
+                payload
+                for message, payload in payloads_by_message
+                if message.text or message.caption
+            ]
+            payloads[0]['text'] = '\n'.join(
+                payload['text'] for payload in caption_payloads
+            ) if caption_payloads else payloads[0]['text']
+            payloads[0]['attachments'] = [
+                attachment
+                for payload in payloads
+                for attachment in payload.get('attachments', [])
+            ]
+        payload = payloads[0]
         payload['vk_peer'] = vk_peer
-        await self.queue.add('tg_to_vk', payload, pair.get('name', ''))
-        logger.info(f"TG {tg_chat_id}#{message.message_id} → очередь VK {vk_peer}")
+        await self.queue.add('tg_to_vk', payload, pair_name)
+        logger.info(
+            "TG %s#%s → очередь VK %s",
+            tg_chat_id,
+            ','.join(str(message.message_id) for message in messages),
+            vk_peer,
+        )
 
     async def handle_telegram_edit(self, message: types.Message):
         tg_chat_id = message.chat.id
