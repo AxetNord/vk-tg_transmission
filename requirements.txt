@@ -1,4 +1,5 @@
 aiogram==3.4.1
+aiohttp-socks==0.8.4
 vk-api==11.9.9
 aiohttp==3.9.3
 python-dotenv==1.0.1

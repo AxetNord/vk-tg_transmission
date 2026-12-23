@@ -20,6 +20,7 @@ from typing import Optional, Set
 
 import aiohttp
 from aiogram import Bot, Dispatcher, types, F
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
 from vk_api import VkApi
@@ -78,7 +79,8 @@ class BridgeBot:
         self.pair_tokens = PairingTokenStore()
 
         # Telegram
-        self.tg_bot = Bot(token=config.TELEGRAM_BOT_TOKEN)
+        telegram_session = AiohttpSession(proxy=config.TELEGRAM_PROXY or None)
+        self.tg_bot = Bot(token=config.TELEGRAM_BOT_TOKEN, session=telegram_session)
         self.tg_dp = Dispatcher()
 
         # VK (синхронный vk_api — вызываем через to_thread)
@@ -501,10 +503,9 @@ class BridgeBot:
 
     async def _download_tg_file(self, file_path: str) -> Optional[bytes]:
         try:
-            url = f"https://api.telegram.org/file/bot{self.config.TELEGRAM_BOT_TOKEN}/{file_path}"
-            async with self.http_session.get(url) as response:
-                if response.status == 200:
-                    return await response.read()
+            destination = io.BytesIO()
+            await self.tg_bot.download_file(file_path, destination=destination)
+            return destination.getvalue()
         except Exception as e:
             logger.error(f"Ошибка скачивания файла из TG: {e}")
         return None

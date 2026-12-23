@@ -14,6 +14,7 @@ class Config:
     def __init__(self):
         # Telegram
         self.TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
+        self.TELEGRAM_PROXY = os.getenv('TELEGRAM_PROXY', '').strip()
 
         # VK
         self.VK_TOKEN = os.getenv('VK_TOKEN', '')

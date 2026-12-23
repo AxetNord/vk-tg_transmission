@@ -138,12 +138,17 @@ cp .env.example .env
 
 ```env
 TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
+TELEGRAM_PROXY=socks5://user:password@proxy.example:1080
 VK_TOKEN=vk1.a.xxx...
 VK_GROUP_ID=123456789
 CHAT_MAPPINGS=[{"telegram_chat_id": -1001234567890, "vk_chat_id": 2000000001}]
 ADMIN_USER_IDS=123456789
 VK_ADMIN_USER_IDS=987654321
 ```
+
+`TELEGRAM_PROXY` необязателен. Поддерживаются HTTP(S)-прокси и SOCKS5;
+укажите адрес вместе с протоколом и, если требуется, учётными данными.
+Прокси используется только для запросов Telegram.
 
 Или отредактируйте файл `data/chat_mappings.json`:
 
