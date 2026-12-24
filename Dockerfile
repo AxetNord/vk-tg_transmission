@@ -13,7 +13,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Копирование исходного кода
-COPY . .
+COPY bot.py config.py storage.py warhammer.py ./
+COPY data/ ./data/
 
 # Создание директории для данных
 RUN mkdir -p /app/data

@@ -31,6 +31,7 @@ from vk_api.utils import get_random_id
 
 from config import Config
 from storage import ChatStore, PairingTokenStore, QueueStore
+from warhammer import ATTACK_PATTERN, roll_attack_text
 
 logging.basicConfig(
     level=logging.INFO,
@@ -159,6 +160,8 @@ class BridgeBot:
         dp.message.register(self.cmd_queue, Command('queue'))
         dp.message.register(self.cmd_delqueue, Command('delqueue'))
         dp.message.register(self.cmd_retry, Command('retry'))
+        dp.message.register(self.cmd_roll, Command('roll'))
+        dp.message.register(self.cmd_roll, F.text.regexp(ATTACK_PATTERN))
         # Пересылка: любые сообщения в привязанных чатах
         dp.message.register(self.handle_telegram_message,
                             F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP, ChatType.PRIVATE}))
@@ -174,6 +177,7 @@ class BridgeBot:
             "🔗 TG↔VK Bridge. Бот пересылает сообщения между связанными чатами.",
             "",
             "Команды:",
+            "<число>А <попадание>+ <ранение>+ <сейв>+ — симуляция D6 (например: 20А 3+ 3+ 2+ или /roll 20А 3+ 3+ 2+)",
             "/pairs — список подключённых пар чатов",
         ]
         if is_adm:
@@ -188,6 +192,13 @@ class BridgeBot:
         else:
             lines.append("(Управление парами доступно только администраторам)")
         await message.answer("\n".join(lines))
+
+    async def cmd_roll(self, message: types.Message, command: CommandObject = None):
+        text = command.args if command else message.text
+        try:
+            await message.answer(roll_attack_text(text or ''))
+        except ValueError as error:
+            await message.answer(str(error))
 
     async def cmd_pairs(self, message: types.Message):
         await message.answer(self._format_pairs(message.chat.id))
@@ -665,6 +676,20 @@ class BridgeBot:
         if not text:
             return False
 
+        command_parts = text.split(maxsplit=1)
+        command = command_parts[0].split('@', 1)[0].lower()
+        if command == '/roll' or ATTACK_PATTERN.fullmatch(text):
+            if command == '/roll':
+                roll_input = command_parts[1] if len(command_parts) > 1 else ''
+            else:
+                roll_input = text
+            try:
+                response = roll_attack_text(roll_input)
+            except ValueError as error:
+                response = str(error)
+            await asyncio.to_thread(self._send_vk_raw, peer_id, response)
+            return True
+
         token = text.upper()
         if token.startswith('PAIR-'):
             pairing = self.pair_tokens.consume(token)
@@ -696,8 +721,6 @@ class BridgeBot:
                 f"{'✅' if paired else '⚠️'} {result}")
             return True
 
-        command_parts = text.split(maxsplit=1)
-        command = command_parts[0].split('@', 1)[0].lower()
         if command not in {
                 '/help', '/pairs', '/delpair', '/status', '/queue',
                 '/delqueue', '/retry'}:

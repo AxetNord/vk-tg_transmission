@@ -272,6 +272,28 @@ class VkEventHandlingTests(unittest.TestCase):
             ['doc7_8'],
         )
 
+    def test_vk_roll_command_is_answered_without_forwarding(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot._send_vk_raw = Mock()
+
+        handled = asyncio.run(bot._handle_vk_control_event(
+            SimpleNamespace(text='20А 3+ 3+ 2+'), 2000000001, {}))
+
+        self.assertTrue(handled)
+        bot._send_vk_raw.assert_called_once()
+        self.assertEqual(bot._send_vk_raw.call_args.args[0], 2000000001)
+        self.assertIn('Неспасённые ранения:', bot._send_vk_raw.call_args.args[1])
+
+    def test_telegram_roll_handler_returns_simulation(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        message = SimpleNamespace(text='20А 3+ 3+ 2+', answer=AsyncMock())
+
+        asyncio.run(bot.cmd_roll(message))
+
+        response = message.answer.await_args.args[0]
+        self.assertIn('Атаки: 20', response)
+        self.assertIn('Неспасённые ранения:', response)
+
     def test_pairs_vk_conversation_when_token_arrives_as_longpoll_event(self):
         bot = BridgeBot.__new__(BridgeBot)
         bot.pair_tokens = SimpleNamespace(consume=Mock(return_value={
