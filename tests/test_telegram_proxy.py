@@ -7,6 +7,19 @@ from bot import BridgeBot
 
 
 class TelegramProxyTests(unittest.TestCase):
+    def test_syncs_current_default_command_menu(self):
+        bot = BridgeBot.__new__(BridgeBot)
+        bot.tg_bot = SimpleNamespace(set_my_commands=AsyncMock())
+
+        asyncio.run(bot._sync_telegram_commands())
+
+        call = bot.tg_bot.set_my_commands.await_args
+        commands = call.args[0]
+        command_names = [command.command for command in commands]
+        self.assertIn('roll', command_names)
+        self.assertNotIn('addpair', command_names)
+        self.assertEqual(len(command_names), len(set(command_names)))
+
     def test_downloads_telegram_file_through_bot_session(self):
         bot = BridgeBot.__new__(BridgeBot)
 

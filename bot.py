@@ -525,8 +525,28 @@ class BridgeBot:
 
     async def _run_telegram(self):
         logger.info("Запуск Telegram поллинга...")
+        try:
+            await self._sync_telegram_commands()
+        except Exception:
+            logger.exception("Не удалось обновить команды Telegram")
         await self.tg_bot.delete_webhook(drop_pending_updates=False)
         await self.tg_dp.start_polling(self.tg_bot, allowed_updates=["message", "edited_message"])
+
+    async def _sync_telegram_commands(self):
+        commands = [
+            types.BotCommand(command='start', description='Запустить бота'),
+            types.BotCommand(command='help', description='Список команд'),
+            types.BotCommand(command='pairs', description='Список подключённых пар'),
+            types.BotCommand(command='roll', description='Симуляция бросков D6'),
+            types.BotCommand(command='pair', description='Создать токен сопряжения'),
+            types.BotCommand(command='delpair', description='Удалить пару чатов'),
+            types.BotCommand(command='status', description='Состояние бота'),
+            types.BotCommand(command='queue', description='Очередь доставки'),
+            types.BotCommand(command='delqueue', description='Удалить запись очереди'),
+            types.BotCommand(command='retry', description='Повторить доставку'),
+        ]
+        await self.tg_bot.set_my_commands(
+            commands, scope=types.BotCommandScopeDefault())
 
     # ==================== VK -> TG ====================
 
